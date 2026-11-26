@@ -304,7 +304,7 @@ func addClientFlags(fs *flag.FlagSet) *clientFlags {
 		logPath:       fs.String("log", "", "write debug logs to this file"),
 		verbose:       fs.Bool("verbose", false, "include tailcat internals in the log file"),
 		mouse:         fs.Bool("mouse", false, "capture the mouse for wheel scrolling (disables normal text selection; toggle with /mouse)"),
-		notify:        fs.String("notify", envOr("TSCHAT_NOTIFY", notify.ModeAuto), "desktop notifications: "+strings.Join(notify.Modes, " | ")+" (default $TSCHAT_NOTIFY or auto)"),
+		notify:        fs.String("notify", envOr("TSCHAT_NOTIFY", notify.ModeAuto), "desktop notifications: "+strings.Join(notify.Modes, " | ")+" (default $TSCHAT_NOTIFY or auto; toggle with /notify)"),
 		notifyPreview: fs.Bool("notify-preview", false, "include the message text in notifications"),
 		notifyWhen:    fs.String("notify-when", "unfocused", "notify when the terminal is: unfocused | always"),
 		downloadDir:   fs.String("download-dir", envOr("TSCHAT_DOWNLOAD_DIR", defaultDownloadDir()), "where /get saves files (default $TSCHAT_DOWNLOAD_DIR or ~/Downloads/tschat)"),
@@ -337,12 +337,14 @@ func (cf *clientFlags) tuiOptions(mode tui.Mode) (tui.Options, error) {
 	default:
 		return o, fmt.Errorf("-notify-when %q: want unfocused or always", *cf.notifyWhen)
 	}
-	n, err := notify.New(*cf.notify, os.Stdout, nil)
-	if err != nil {
-		return o, err
+	notifyMode := *cf.notify
+	if notifyMode == notify.ModeOff {
+		// Start with notifications off; /notify on uses the detected kind.
+		notifyMode, o.NotifyOff = notify.ModeAuto, true
 	}
-	if n.Mode() != notify.ModeOff {
-		o.Notifier = n
+	var err error
+	if o.Notifier, err = notify.New(notifyMode, os.Stdout, nil); err != nil {
+		return o, err
 	}
 	if o.MaxAttachment, err = files.ParseSize(*cf.maxAttachment); err != nil {
 		return o, fmt.Errorf("-max-attachment-size: %w", err)

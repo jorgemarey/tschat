@@ -60,7 +60,8 @@ type Options struct {
 	DownloadDir    string
 	Mouse          bool // capture the mouse (wheel scrolling); toggle with /mouse
 
-	Notifier      *notify.Notifier // nil disables notifications
+	Notifier      *notify.Notifier // nil disables notifications entirely
+	NotifyOff     bool             // start with notifications off (/notify turns them on)
 	NotifyPreview bool             // include message text in notifications
 	NotifyAlways  bool             // notify even while the terminal has focus
 
@@ -148,8 +149,15 @@ type model struct {
 	outbox  chan proto.Frame
 	exitErr error
 
-	focused  bool
-	showHelp bool
+	focused   bool
+	showHelp  bool
+	notifyOff bool
+
+	// autocompletion
+	sugg       []suggestion
+	suggSel    int
+	suggHidden bool   // closed with esc until the input changes
+	suggFor    string // input the suggestions were computed for
 
 	// attachments
 	atts       map[int]*attachment
@@ -208,18 +216,19 @@ func newModel(o Options, cancel context.CancelFunc) *model {
 		in.CharLimit = 0
 	}
 	return &model{
-		o:       o,
-		ctx:     context.Background(),
-		cancel:  cancel,
-		outbox:  make(chan proto.Frame, 64),
-		status:  Status{Text: "starting…"},
-		vp:      viewport.New(80, 20),
-		input:   in,
-		mouse:   o.Mouse,
-		focused: true,
-		atts:    map[int]*attachment{},
-		attByID: map[string]*attachment{},
-		uploads: map[int]*upload{},
+		o:         o,
+		ctx:       context.Background(),
+		cancel:    cancel,
+		outbox:    make(chan proto.Frame, 64),
+		status:    Status{Text: "starting…"},
+		vp:        viewport.New(80, 20),
+		input:     in,
+		mouse:     o.Mouse,
+		focused:   true,
+		notifyOff: o.NotifyOff,
+		atts:      map[int]*attachment{},
+		attByID:   map[string]*attachment{},
+		uploads:   map[int]*upload{},
 	}
 }
 
@@ -273,13 +282,48 @@ func (m *model) layout() {
 	m.input.SetWidth(max(10, m.width))
 	m.input.SetHeight(lines)
 	m.vp.Width = m.width
-	m.vp.Height = max(1, m.height-2-lines-len(m.uploadLines())) // header + separator + input
+	extra := len(m.uploadLines()) + len(m.suggestionLines())
+	atBottom := m.vp.AtBottom()
+	m.vp.Height = max(1, m.height-2-lines-extra) // header + separator + input
+	if atBottom {
+		// Keep following the conversation when the input, uploads or
+		// suggestions take more or less room.
+		m.vp.GotoBottom()
+	}
+}
+
+// cmdNotify handles /notify [on|off].
+func (m *model) cmdNotify(args []string) {
+	if m.o.Notifier == nil {
+		m.addError("notifications are unavailable")
+		return
+	}
+	switch {
+	case len(args) == 0:
+		m.notifyOff = !m.notifyOff
+	case args[0] == "on":
+		m.notifyOff = false
+	case args[0] == "off":
+		m.notifyOff = true
+	default:
+		m.addError("usage: /notify [on|off]")
+		return
+	}
+	if m.notifyOff {
+		m.addSystem("notifications off")
+		return
+	}
+	when := "when the terminal is not focused"
+	if m.o.NotifyAlways {
+		when = "for every message"
+	}
+	m.addSystem(fmt.Sprintf("notifications on (%s, %s)", m.o.Notifier.Mode(), when))
 }
 
 // notify shows a desktop notification unless the user is looking at the chat.
 func (m *model) notify(from, room, body string) {
 	n := m.o.Notifier
-	if n == nil || (m.focused && !m.o.NotifyAlways) {
+	if n == nil || m.notifyOff || (m.focused && !m.o.NotifyAlways) {
 		return
 	}
 	title := "tschat · " + from
@@ -441,9 +485,30 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// Chat.
+	if m.suggestionsVisible() {
+		switch k.Type {
+		case tea.KeyTab:
+			m.acceptSuggestion()
+			return m, nil
+		case tea.KeyUp:
+			m.moveSuggestion(-1)
+			return m, nil
+		case tea.KeyDown:
+			m.moveSuggestion(1)
+			return m, nil
+		case tea.KeyEsc:
+			m.suggHidden = true
+			m.layout()
+			return m, nil
+		}
+	}
+	if k.Type == tea.KeyTab {
+		return m, nil // nothing to complete; don't insert a tab
+	}
 	if k.Type == tea.KeyEnter && !k.Alt {
 		line := m.input.Value()
 		m.input.Reset()
+		m.updateSuggestions()
 		m.layout()
 		return m.submit(line)
 	}
@@ -464,6 +529,7 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	default:
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(k)
+		m.updateSuggestions()
 		m.layout()
 		return m, cmd
 	}
@@ -505,6 +571,9 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 			return m, m.cmdGet(strings.Join(args, " "))
 		case "/view", "/v":
 			return m, m.cmdView(strings.Join(args, " "))
+		case "/notify":
+			m.cmdNotify(args)
+			return m, nil
 		case "/mouse":
 			m.mouse = !m.mouse
 			if m.mouse {
@@ -836,6 +905,9 @@ func (m *model) View() string {
 	}
 	view := m.header() + "\n" + m.vp.View() + "\n"
 	for _, l := range m.uploadLines() {
+		view += l + "\n"
+	}
+	for _, l := range m.suggestionLines() {
 		view += l + "\n"
 	}
 	return view + m.separator() + "\n" + footer

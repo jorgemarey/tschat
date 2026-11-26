@@ -62,15 +62,21 @@ kill -HUP <pid>    # reload users/rooms
 ## Using the TUI
 
 - Messages show as chat bubbles: yours on the right, everyone else's on the left.
-  Consecutive messages from the same person within 5 minutes are grouped, and
+  Consecutive messages from the same person within 5 minutes are grouped into one bubble
+  that shows the time of the last message, and
   day separators mark each new day. Below 50 columns it switches to plain lines.
 - **Enter** sends. **Alt+Enter** or **Ctrl+J** adds a new line; the input grows to 5 lines.
 - Scroll with **PgUp/PgDn**. When the input is empty, **↑/↓** and **Home/End** scroll too.
   If you've scrolled up, new messages show a "↓ N new messages" marker.
 - The mouse is not captured by default, so normal text selection works.
   `--mouse` (or `/mouse` while chatting) turns on wheel scrolling; hold Shift to select text.
-- Commands: `/join <room>`, `/rooms`, `/who [room]`, `/send <path>`, `/get <n>`, `/view <n>`, `/mouse`,
-  `/help`, `/quit`. `/help` (or `?` in the room picker) opens a panel with every command
+- **Autocomplete:** typing `/` shows matching commands, and after a command its arguments:
+  rooms for `/join`, file numbers for `/get` and `/view`, `on`/`off` for `/notify`, and file
+  paths for `/send`. Path completion works like a shell: directories end in `/`, hidden
+  files only show after a `.`, spaces become `\ `, and `~` works. Use `↑`/`↓` to choose,
+  **Tab** to complete and **Esc** to close the list. **Enter** always sends what you typed.
+- Commands: `/join <room>`, `/rooms`, `/who [room]`, `/send <path>`, `/get <n>`, `/view <n>`,
+  `/notify [on|off]`, `/mouse`, `/help`, `/quit`. `/help` (or `?` in the room picker) opens a panel with every command
   and key. Start a message with `//` to send a literal `/`.
 
 ## Attachments
@@ -116,6 +122,8 @@ kill -HUP <pid>    # reload users/rooms
 
 - When the terminal doesn't have focus, every new message in the current room (hub) or
   from your peer (p2p) shows a desktop notification.
+- `/notify` turns notifications off and on during a chat (`/notify on|off` sets the state
+  directly). Starting with `--notify off` begins with them off; `/notify on` still works.
 - `--notify auto|osc9|osc777|osc99|bell|off` (or `$TSCHAT_NOTIFY`).
   - `auto` uses OSC 99 in kitty, OSC 777 in VTE/foot, and OSC 9 everywhere else.
   - OSC 9 works in iTerm2, WezTerm, Ghostty, Windows Terminal and Rex.

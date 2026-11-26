@@ -19,24 +19,18 @@ func (m *model) helpSections() []struct {
 		items []helpItem
 	}
 	var cmds []helpItem
-	if m.o.Mode == ModeHub {
-		cmds = append(cmds,
-			helpItem{"/join <room>", "switch to another room"},
-			helpItem{"/rooms", "list rooms and their settings"},
-			helpItem{"/who [room]", "who is online"},
-		)
+	for _, c := range m.commands() {
+		k := c.name
+		if c.args != "" {
+			k += " " + c.args
+		}
+		cmds = append(cmds, helpItem{k, c.desc})
 	}
-	cmds = append(cmds,
-		helpItem{"/send <path>", "send a file (drag it into the terminal to paste its path)"},
-		helpItem{"/get <n>", "download file number n into " + tildePath(m.o.DownloadDir)},
-		helpItem{"/view <n>", viewHelp(m.o.Images)},
-		helpItem{"/mouse", "toggle mouse capture (wheel scrolling vs. text selection)"},
-		helpItem{"/help", "show this help"},
-		helpItem{"/quit", "leave"},
-		helpItem{"//text", "send a message that starts with /"},
-	)
+	cmds = append(cmds, helpItem{"//text", "send a message that starts with /"})
 	keys := []helpItem{
 		{"enter", "send"},
+		{"tab", "complete a command, room, file number or path"},
+		{"↑ ↓", "choose a suggestion (while suggestions are shown)"},
 		{"alt+enter, ctrl+j", "new line"},
 		{"pgup / pgdn", "scroll"},
 		{"↑ ↓ home end", "scroll (when the input is empty)"},

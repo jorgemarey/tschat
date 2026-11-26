@@ -229,11 +229,7 @@ func renderBubble(group []entry, o renderOpts) string {
 		lines = append(lines, border.Render("│")+" "+pad(header)+" "+border.Render("│"))
 	}
 	for _, l := range body {
-		text := pad(l.text)
-		if l.right {
-			text = strings.Repeat(" ", inner-ansi.StringWidth(l.text)) + l.text
-		}
-		lines = append(lines, border.Render("│")+" "+text+" "+border.Render("│"))
+		lines = append(lines, border.Render("│")+" "+pad(l.text)+" "+border.Render("│"))
 	}
 	fill := inner + 2 - ansi.StringWidth(label) - 1
 	lines = append(lines, border.Render("╰"+strings.Repeat("─", fill))+styleDim.Render(label)+border.Render("─╯"))
@@ -249,12 +245,11 @@ func renderBubble(group []entry, o renderOpts) string {
 	return strings.Join(lines, "\n")
 }
 
-// bubbleBody builds the bubble body: each message's wrapped lines, followed
-// by a faint timestamp when the next message was sent in a different
-// minute. The final message's time goes in the border instead.
+// bubbleBody builds the bubble body: each message's wrapped lines. Only the
+// last message's time is shown, in the bottom border.
 func bubbleBody(group []entry, o renderOpts, maxInner int) []bodyLine {
 	var body []bodyLine
-	for i, m := range group {
+	for _, m := range group {
 		if m.att != nil {
 			body = append(body, attachmentLines(m.att, maxInner)...)
 		}
@@ -263,18 +258,11 @@ func bubbleBody(group []entry, o renderOpts, maxInner int) []bodyLine {
 				body = append(body, bodyLine{text: l})
 			}
 		}
-		if i < len(group)-1 {
-			cur := m.ts.In(o.loc).Format("15:04")
-			if group[i+1].ts.In(o.loc).Format("15:04") != cur {
-				body = append(body, bodyLine{text: styleDim.Render(cur), right: true})
-			}
-		}
 	}
 	return body
 }
 
-// bodyLine is one row inside a bubble; right-aligned rows are timestamps.
+// bodyLine is one row inside a bubble.
 type bodyLine struct {
-	text  string
-	right bool
+	text string
 }

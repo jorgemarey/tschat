@@ -44,8 +44,9 @@ func TestBubbleAlignmentAndGrouping(t *testing.T) {
 	if strings.Contains(got, "me\n") || strings.Contains(got, "│ me ") {
 		t.Errorf("own bubble should have no name header:\n%s", got)
 	}
-	// Inner time between messages sent in different minutes, last time in border.
-	if !strings.Contains(got, "11:50") || !strings.Contains(got, "─ 11:51 ─╯") || !strings.Contains(got, "─ 11:52 ─╯") {
+	// A group shows only its last message's time, in the border; earlier
+	// times are not shown even when they differ.
+	if strings.Contains(got, "11:50") || !strings.Contains(got, "─ 11:51 ─╯") || !strings.Contains(got, "─ 11:52 ─╯") {
 		t.Errorf("timestamps wrong:\n%s", got)
 	}
 	// Bob's bubble starts at the left; mine ends at the right edge.

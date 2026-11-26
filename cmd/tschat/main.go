@@ -1,0 +1,457 @@
+// Command tschat is a chat over tailcat: a hub server with rooms, a
+// terminal client, and one-to-one peer-to-peer chats. No Tailscale account,
+// tailnet, or root is needed.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/tailscale/tailcat"
+	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
+
+	"github.com/jorgemarey/tschat/internal/client"
+	"github.com/jorgemarey/tschat/internal/config"
+	"github.com/jorgemarey/tschat/internal/identity"
+	"github.com/jorgemarey/tschat/internal/server"
+	"github.com/jorgemarey/tschat/internal/tui"
+)
+
+const usage = `tschat — chat over tailcat (no account, no tailnet, no root)
+
+Usage:
+  tschat serve  [-c config.hcl | quick flags]   run a hub server
+  tschat join   <address> -u <user> [-r room]   join a hub (TUI)
+  tschat p2p    -u <user> [--peer nodekey:...]  host a one-to-one chat
+  tschat p2p    <address> -u <user>             join a one-to-one chat
+  tschat id     [--key path]                    print your public key
+  tschat genkey <path>                          create a server key (stable address)
+
+Run "tschat <command> -h" for the flags of each command.
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	var err error
+	switch cmd {
+	case "serve":
+		err = cmdServe(args)
+	case "join":
+		err = cmdJoin(args)
+	case "p2p":
+		err = cmdP2P(args)
+	case "id":
+		err = cmdID(args)
+	case "genkey":
+		err = cmdGenkey(args)
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(2)
+		}
+		fmt.Fprintln(os.Stderr, "tschat:", err)
+		os.Exit(1)
+	}
+}
+
+// parseArgs parses flags that may appear before or after positional
+// arguments, returning the positional arguments.
+func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return pos, nil
+		}
+		if args[0] == "--" {
+			return append(pos, args[1:]...), nil
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+func tailcatLogf(verbose bool) logger.Logf {
+	if verbose {
+		return log.Printf
+	}
+	return logger.Discard
+}
+
+// --- serve ---
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	cfgPath := fs.String("c", "", "HCL config file (rooms, users, storage)")
+	verbose := fs.Bool("verbose", false, "log tailcat internals")
+	debug := fs.Bool("debug", false, "debug-level logging")
+	// Quick mode: a single room configured from flags.
+	room := fs.String("room", "general", "quick mode: room name")
+	access := fs.String("access", config.AccessOpen, "quick mode: open | invite")
+	storage := fs.String("storage", config.BackendNone, "quick mode: none (stateless) | bolt | sqlite")
+	dbPath := fs.String("db", "", "quick mode: database path (bolt/sqlite)")
+	maxMsgs := fs.Int("max-messages", 0, "quick mode: messages kept per room (0 = unlimited)")
+	maxSize := fs.Int("max-message-size", config.DefaultMaxMessageSize, "quick mode: max message size in bytes")
+	keyFile := fs.String("key-file", "", "quick mode: server key file for a stable address")
+	port := fs.Int("port", config.DefaultPort, "quick mode: tailcat port")
+	var allow multiFlag
+	fs.Var(&allow, "allow", "quick mode, invite access: name=nodekey:... (repeatable)")
+	if _, err := parseArgs(fs, args); err != nil {
+		return err
+	}
+
+	level := slog.LevelInfo
+	if *debug {
+		level = slog.LevelDebug
+	}
+	logg := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+
+	var cfg *config.Config
+	var reload chan *config.Config
+	if *cfgPath != "" {
+		var quick []string
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "c", "verbose", "debug":
+			default:
+				quick = append(quick, "-"+f.Name)
+			}
+		})
+		if len(quick) > 0 {
+			return fmt.Errorf("%s cannot be combined with -c; put them in the config file", strings.Join(quick, ", "))
+		}
+		var err error
+		if cfg, err = config.Load(*cfgPath); err != nil {
+			return err
+		}
+		reload = make(chan *config.Config, 1)
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		go func() {
+			for range hup {
+				nc, err := config.Load(*cfgPath)
+				if err != nil {
+					logg.Error("config reload: keeping old config", "err", err)
+					continue
+				}
+				reload <- nc
+			}
+		}()
+	} else {
+		var err error
+		if cfg, err = quickConfig(*room, *access, *storage, *dbPath, *maxMsgs, *maxSize, *keyFile, *port, allow); err != nil {
+			return err
+		}
+	}
+
+	if !*verbose {
+		log.SetOutput(io.Discard) // tailscale packages log via the std logger
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	return server.Run(ctx, server.Options{
+		Config:      cfg,
+		Log:         logg,
+		TailcatLogf: tailcatLogf(*verbose),
+		Reload:      reload,
+		OnReady: func(addr tailcat.Addr) {
+			fmt.Fprintf(os.Stderr, "\ntschat hub ready. Join with:\n\n  tschat join %s -u <name>\n\n", addr)
+			fmt.Println(addr)
+		},
+	})
+}
+
+func quickConfig(room, access, storage, dbPath string, maxMsgs, maxSize int, keyFile string, port int, allow []string) (*config.Config, error) {
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("port %d out of range", port)
+	}
+	cfg := &config.Config{
+		Server: config.Server{
+			KeyFile:           keyFile,
+			Port:              uint16(port),
+			MaxMessageSize:    maxSize,
+			HistoryOnJoin:     config.DefaultHistoryOnJoin,
+			MessagesPerSecond: config.DefaultMessagesPerSecond,
+			Burst:             config.DefaultBurst,
+			Storage:           config.Storage{Type: storage, Path: dbPath},
+		},
+		Users: map[string]key.NodePublic{},
+		Rooms: map[string]*config.Room{},
+	}
+	r := &config.Room{
+		Name:           room,
+		Storage:        config.StorageEphemeral,
+		MaxMessages:    maxMsgs,
+		MaxMessageSize: maxSize,
+		Access:         access,
+	}
+	if storage != config.BackendNone {
+		r.Storage = config.StoragePersistent
+	}
+	for _, a := range allow {
+		name, ks, ok := strings.Cut(a, "=")
+		if !ok {
+			return nil, fmt.Errorf("-allow %q: want name=nodekey:...", a)
+		}
+		k, err := identity.ParsePublic(ks)
+		if err != nil {
+			return nil, fmt.Errorf("-allow %q: %v", a, err)
+		}
+		cfg.Users[name] = k
+		r.Members = append(r.Members, name)
+	}
+	if access == config.AccessOpen && len(allow) > 0 {
+		// In an open room the allow list just reserves the names.
+		r.Members = nil
+	}
+	cfg.Rooms[room] = r
+	return cfg, cfg.Validate()
+}
+
+// --- client side ---
+
+type clientFlags struct {
+	user    *string
+	port    *int
+	keyPath *string
+	logPath *string
+	verbose *bool
+}
+
+func addClientFlags(fs *flag.FlagSet) *clientFlags {
+	return &clientFlags{
+		user:    fs.String("u", os.Getenv("TSCHAT_USER"), "username (default $TSCHAT_USER)"),
+		port:    fs.Int("port", config.DefaultPort, "tailcat port"),
+		keyPath: fs.String("key", "", "identity key file (default ~/.config/tschat/identity.json)"),
+		logPath: fs.String("log", "", "write debug logs to this file"),
+		verbose: fs.Bool("verbose", false, "include tailcat internals in the log file"),
+	}
+}
+
+// setup validates the common flags, loads the identity key and redirects
+// logging away from the terminal.
+func (cf *clientFlags) setup() (k key.NodePrivate, logf logger.Logf, cleanup func(), err error) {
+	if *cf.user == "" {
+		return k, nil, nil, errors.New("a username is required: -u <name>")
+	}
+	if *cf.port < 1 || *cf.port > 65535 {
+		return k, nil, nil, fmt.Errorf("port %d out of range", *cf.port)
+	}
+	if k, err = loadClientKey(*cf.keyPath, true); err != nil {
+		return k, nil, nil, err
+	}
+	logf = logger.Discard
+	cleanup = func() {}
+	log.SetOutput(io.Discard)
+	if *cf.logPath != "" {
+		f, err := os.OpenFile(*cf.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return k, nil, nil, err
+		}
+		log.SetOutput(f)
+		if *cf.verbose {
+			logf = log.Printf
+		}
+		cleanup = func() { f.Close() }
+	}
+	return k, logf, cleanup, nil
+}
+
+func loadClientKey(path string, announce bool) (key.NodePrivate, error) {
+	if path == "" {
+		var err error
+		if path, err = identity.DefaultClientKeyPath(); err != nil {
+			return key.NodePrivate{}, err
+		}
+	}
+	k, created, err := identity.LoadOrCreateClient(path)
+	if err != nil {
+		return k, err
+	}
+	if created && announce {
+		fmt.Fprintf(os.Stderr, "created new identity %s\n  public key: %s\n", path, k.Public())
+	}
+	return k, nil
+}
+
+func cmdJoin(args []string) error {
+	fs := flag.NewFlagSet("join", flag.ContinueOnError)
+	cf := addClientFlags(fs)
+	room := fs.String("r", "", "room to join (default: pick from a list)")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: tschat join <address> -u <user> [-r room]")
+	}
+	addr := tailcat.Addr(strings.TrimSpace(pos[0]))
+	if _, err := tailcat.ParseAddr(addr); err != nil {
+		return fmt.Errorf("invalid address: %w", err)
+	}
+	k, logf, cleanup, err := cf.setup()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	port := uint16(*cf.port)
+	return tui.Run(tui.Options{
+		Mode: tui.ModeHub,
+		User: *cf.user,
+		Room: strings.TrimPrefix(*room, "#"),
+		Connect: func(ctx context.Context, report func(tui.Status)) (*client.Conn, error) {
+			report(tui.Status{Text: "connecting to hub over tailcat…"})
+			ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			return client.Dial(ctx, addr, port, k, logf)
+		},
+	})
+}
+
+func cmdP2P(args []string) error {
+	fs := flag.NewFlagSet("p2p", flag.ContinueOnError)
+	cf := addClientFlags(fs)
+	peerStr := fs.String("peer", "", "host: only admit this key (nodekey:...); default: the first to connect")
+	maxSize := fs.Int("max-message-size", config.DefaultMaxMessageSize, "max message size in bytes")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return errors.New("usage: tschat p2p [address] -u <user>")
+	}
+	var peer key.NodePublic
+	if *peerStr != "" {
+		if len(pos) == 1 {
+			return errors.New("-peer only applies when hosting")
+		}
+		if peer, err = identity.ParsePublic(*peerStr); err != nil {
+			return fmt.Errorf("-peer: %w", err)
+		}
+	}
+	k, logf, cleanup, err := cf.setup()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	port := uint16(*cf.port)
+
+	var connect tui.ConnectFunc
+	if len(pos) == 1 {
+		addr := tailcat.Addr(strings.TrimSpace(pos[0]))
+		if _, err := tailcat.ParseAddr(addr); err != nil {
+			return fmt.Errorf("invalid address: %w", err)
+		}
+		connect = func(ctx context.Context, report func(tui.Status)) (*client.Conn, error) {
+			report(tui.Status{Text: "connecting to peer over tailcat…"})
+			ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			c, err := client.Dial(ctx, addr, port, k, logf)
+			if errors.Is(err, client.ErrDialTimeout) {
+				err = errors.New("timed out: the host may have quit, or someone else already joined this chat")
+			}
+			return c, err
+		}
+	} else {
+		connect = func(ctx context.Context, report func(tui.Status)) (*client.Conn, error) {
+			report(tui.Status{Text: "starting tailcat node…"})
+			h, err := client.NewHost(ctx, port, peer, logf)
+			if err != nil {
+				return nil, err
+			}
+			text := "waiting for your peer to connect…"
+			if !peer.IsZero() {
+				text = "waiting for " + peer.ShortString() + " to connect…"
+			}
+			report(tui.Status{Text: text, Addr: fmt.Sprintf("tschat p2p %s -u <name>", h.Addr())})
+			c, err := h.Accept(ctx)
+			if err != nil {
+				h.Close()
+			}
+			return c, err
+		}
+	}
+	return tui.Run(tui.Options{
+		Mode:           tui.ModeP2P,
+		User:           *cf.user,
+		Connect:        connect,
+		MaxMessageSize: *maxSize,
+	})
+}
+
+// --- keys ---
+
+func cmdID(args []string) error {
+	fs := flag.NewFlagSet("id", flag.ContinueOnError)
+	keyPath := fs.String("key", "", "identity key file (default ~/.config/tschat/identity.json)")
+	if _, err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	k, err := loadClientKey(*keyPath, false)
+	if err != nil {
+		return err
+	}
+	fmt.Println(k.Public())
+	return nil
+}
+
+func cmdGenkey(args []string) error {
+	fs := flag.NewFlagSet("genkey", flag.ContinueOnError)
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: tschat genkey <path>")
+	}
+	log.SetOutput(io.Discard)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pk, err := identity.NewServerKey(ctx)
+	if err != nil {
+		return err
+	}
+	if err := identity.Save(pos[0], pk); err != nil {
+		return err
+	}
+	setup, err := identity.PrepareServer(ctx, pk)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "wrote %s (DERP region %d, %s)\nserver address:\n", pos[0], setup.Region.RegionID, setup.Region.RegionName)
+	fmt.Println(setup.Addr)
+	return nil
+}

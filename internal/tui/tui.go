@@ -1,0 +1,729 @@
+// Package tui is the Bubble Tea terminal client for hub and peer-to-peer
+// chats.
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/jorgemarey/tschat/internal/client"
+	"github.com/jorgemarey/tschat/internal/proto"
+)
+
+// Mode selects hub or peer-to-peer behaviour.
+type Mode int
+
+const (
+	ModeHub Mode = iota
+	ModeP2P
+)
+
+// Status is a progress report shown while connecting.
+type Status struct {
+	Text string
+	Addr string // p2p host: the address to share
+}
+
+// ConnectFunc establishes the connection, reporting progress via report.
+type ConnectFunc func(ctx context.Context, report func(Status)) (*client.Conn, error)
+
+// Options configures the TUI.
+type Options struct {
+	Mode           Mode
+	User           string
+	Room           string // hub: room to join directly (optional)
+	Connect        ConnectFunc
+	MaxMessageSize int // p2p: outgoing message limit
+}
+
+// Run runs the TUI until the user quits.
+func Run(o Options) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newModel(o, cancel)
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	m.prog = p
+	go m.connect(ctx)
+	_, err := p.Run()
+	cancel()
+	if m.conn != nil {
+		m.conn.Close()
+	}
+	if err != nil {
+		return err
+	}
+	return m.exitErr
+}
+
+type state int
+
+const (
+	stConnecting state = iota
+	stHandshake
+	stPicking
+	stChat
+	stEnded
+)
+
+type entryKind int
+
+const (
+	kindMsg entryKind = iota
+	kindSystem
+	kindError
+)
+
+type entry struct {
+	kind entryKind
+	ts   time.Time
+	from string
+	body string
+}
+
+// Bubble Tea messages.
+type (
+	statusMsg    Status
+	connectedMsg struct{ conn *client.Conn }
+	connErrMsg   struct{ err error }
+	frameMsg     struct{ f proto.Frame }
+	recvErrMsg   struct{ err error }
+)
+
+type model struct {
+	o       Options
+	prog    *tea.Program
+	cancel  context.CancelFunc
+	conn    *client.Conn
+	outbox  chan proto.Frame
+	exitErr error
+
+	state   state
+	status  Status
+	err     string
+	wasChat bool // ended while chatting: keep showing the conversation
+
+	// hub
+	room    string
+	rooms   []proto.RoomInfo
+	users   []string
+	pick    int
+	pickErr string
+	// p2p
+	peer string
+
+	entries []entry
+	vp      viewport.Model
+	input   textinput.Model
+	width   int
+	height  int
+}
+
+func newModel(o Options, cancel context.CancelFunc) *model {
+	in := textinput.New()
+	in.Placeholder = "type a message, /help for commands"
+	in.Prompt = "> "
+	in.Focus()
+	if o.MaxMessageSize > 0 {
+		in.CharLimit = o.MaxMessageSize
+	}
+	return &model{
+		o:      o,
+		cancel: cancel,
+		outbox: make(chan proto.Frame, 64),
+		status: Status{Text: "starting…"},
+		vp:     viewport.New(80, 20),
+		input:  in,
+	}
+}
+
+// connect runs in its own goroutine.
+func (m *model) connect(ctx context.Context) {
+	conn, err := m.o.Connect(ctx, func(s Status) { m.prog.Send(statusMsg(s)) })
+	if err != nil {
+		if ctx.Err() == nil {
+			m.prog.Send(connErrMsg{err})
+		}
+		return
+	}
+	m.prog.Send(connectedMsg{conn})
+}
+
+func (m *model) recvCmd() tea.Cmd {
+	conn := m.conn
+	return func() tea.Msg {
+		f, err := conn.Recv()
+		if err != nil {
+			return recvErrMsg{err}
+		}
+		return frameMsg{f}
+	}
+}
+
+// writeLoop sends queued frames in order.
+func (m *model) writeLoop(conn *client.Conn) {
+	for f := range m.outbox {
+		if err := conn.Send(f); err != nil {
+			m.prog.Send(recvErrMsg{err})
+			return
+		}
+	}
+}
+
+func (m *model) send(f proto.Frame) {
+	select {
+	case m.outbox <- f:
+	default:
+		m.addError("outgoing queue full; message dropped")
+	}
+}
+
+func (m *model) Init() tea.Cmd { return textinput.Blink }
+
+func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		m.vp.Width = msg.Width
+		m.vp.Height = max(1, msg.Height-3)
+		m.input.Width = max(10, msg.Width-4)
+		m.refresh(true)
+		return m, nil
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+
+	case statusMsg:
+		m.status = Status(msg)
+		return m, nil
+
+	case connectedMsg:
+		m.conn = msg.conn
+		go m.writeLoop(msg.conn)
+		m.state = stHandshake
+		m.status = Status{Text: "handshaking…"}
+		m.send(proto.Frame{Type: proto.TypeHello, Proto: proto.Version, User: m.o.User})
+		return m, m.recvCmd()
+
+	case connErrMsg:
+		m.end(msg.err.Error())
+		return m, nil
+
+	case recvErrMsg:
+		if m.state == stEnded {
+			return m, nil
+		}
+		reason := "connection closed"
+		if m.o.Mode == ModeP2P && m.peer != "" {
+			reason = m.peer + " left the chat"
+		} else if !errors.Is(msg.err, io.EOF) && !errors.Is(msg.err, net.ErrClosed) {
+			reason = "connection lost: " + msg.err.Error()
+		}
+		m.end(reason)
+		return m, nil
+
+	case frameMsg:
+		var cmd tea.Cmd
+		if m.o.Mode == ModeP2P {
+			cmd = m.handleP2PFrame(msg.f)
+		} else {
+			cmd = m.handleHubFrame(msg.f)
+		}
+		if m.state == stEnded {
+			return m, cmd
+		}
+		return m, tea.Batch(cmd, m.recvCmd())
+	}
+	return m, nil
+}
+
+func (m *model) end(reason string) {
+	m.wasChat = m.state == stChat
+	m.state = stEnded
+	m.err = reason
+	if m.wasChat {
+		m.addError(reason)
+	} else {
+		m.exitErr = errors.New(reason)
+	}
+}
+
+func (m *model) quit() (tea.Model, tea.Cmd) {
+	m.cancel()
+	return m, tea.Quit
+}
+
+func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if k.Type == tea.KeyCtrlC {
+		return m.quit()
+	}
+	switch m.state {
+	case stEnded:
+		switch k.String() {
+		case "q", "esc", "enter":
+			return m.quit()
+		}
+		return m, nil
+	case stConnecting, stHandshake:
+		if k.String() == "esc" {
+			return m.quit()
+		}
+		return m, nil
+	case stPicking:
+		switch k.String() {
+		case "up", "k":
+			m.movePick(-1)
+		case "down", "j":
+			m.movePick(1)
+		case "enter":
+			if m.pick < len(m.rooms) && m.rooms[m.pick].Allowed {
+				m.pickErr = ""
+				m.send(proto.Frame{Type: proto.TypeJoin, Room: m.rooms[m.pick].Name})
+			}
+		case "q", "esc":
+			return m.quit()
+		}
+		return m, nil
+	}
+
+	// Chat.
+	switch k.Type {
+	case tea.KeyEnter:
+		line := m.input.Value()
+		m.input.Reset()
+		return m.submit(line)
+	case tea.KeyPgUp, tea.KeyPgDown:
+		var cmd tea.Cmd
+		m.vp, cmd = m.vp.Update(k)
+		return m, cmd
+	}
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(k)
+	return m, cmd
+}
+
+func (m *model) movePick(d int) {
+	if len(m.rooms) == 0 {
+		return
+	}
+	m.pick = (m.pick + d + len(m.rooms)) % len(m.rooms)
+}
+
+func (m *model) submit(line string) (tea.Model, tea.Cmd) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return m, nil
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		fields := strings.Fields(trimmed)
+		cmd, args := fields[0], fields[1:]
+		switch cmd {
+		case "/quit", "/q", "/exit":
+			return m.quit()
+		case "/help", "/?":
+			m.addSystem(m.helpText())
+			return m, nil
+		}
+		if m.o.Mode == ModeHub {
+			switch cmd {
+			case "/join", "/j":
+				if len(args) != 1 {
+					m.addError("usage: /join <room>")
+				} else {
+					m.send(proto.Frame{Type: proto.TypeJoin, Room: strings.TrimPrefix(args[0], "#")})
+				}
+				return m, nil
+			case "/rooms":
+				m.send(proto.Frame{Type: proto.TypeRooms})
+				return m, nil
+			case "/who":
+				f := proto.Frame{Type: proto.TypeWho}
+				if len(args) > 0 {
+					f.Room = strings.TrimPrefix(args[0], "#")
+				}
+				m.send(f)
+				return m, nil
+			}
+		}
+		if !strings.HasPrefix(trimmed, "//") {
+			m.addError("unknown command " + cmd + " (try /help; start with // to send a literal /)")
+			return m, nil
+		}
+		line = trimmed[1:]
+	}
+
+	if m.o.Mode == ModeHub {
+		m.send(proto.Frame{Type: proto.TypeSend, Body: line})
+		return m, nil
+	}
+	body := proto.Sanitize(line)
+	if body == "" {
+		return m, nil
+	}
+	if m.o.MaxMessageSize > 0 && len(body) > m.o.MaxMessageSize {
+		m.addError(fmt.Sprintf("message too long (%d > %d bytes)", len(body), m.o.MaxMessageSize))
+		return m, nil
+	}
+	msg := proto.Message{From: m.o.User, Body: body, TS: time.Now().UTC()}
+	m.send(proto.Frame{Type: proto.TypeMsg, Msg: &msg})
+	m.addMsg(msg)
+	return m, nil
+}
+
+func (m *model) helpText() string {
+	if m.o.Mode == ModeP2P {
+		return "commands: /quit · /help · start a message with // to send a literal /"
+	}
+	return "commands: /join <room> · /rooms · /who [room] · /quit · /help · PgUp/PgDn scroll"
+}
+
+func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
+	switch f.Type {
+	case proto.TypeWelcome:
+		m.rooms = f.Rooms
+		m.state = stPicking
+		m.selectFirstAllowed()
+		if m.o.Room != "" {
+			m.send(proto.Frame{Type: proto.TypeJoin, Room: m.o.Room})
+		}
+	case proto.TypeJoined:
+		m.room = f.Room
+		m.users = f.Users
+		m.entries = nil
+		m.addSystem(fmt.Sprintf("joined #%s — %s", f.Room, m.roomSummary(f.Room)))
+		for _, h := range f.History {
+			m.addMsg(h)
+		}
+		if len(f.History) > 0 {
+			m.addSystem("— end of history —")
+		}
+		m.state = stChat
+		m.refresh(true)
+	case proto.TypeMsg:
+		if f.Msg != nil && f.Msg.Room == m.room {
+			m.addMsg(*f.Msg)
+		}
+	case proto.TypePresence:
+		if f.Room != m.room {
+			break
+		}
+		if f.Event == proto.EventJoin {
+			m.users = appendUnique(m.users, f.User)
+			m.addSystem(proto.Sanitize(f.User) + " joined")
+		} else {
+			m.users = remove(m.users, f.User)
+			m.addSystem(proto.Sanitize(f.User) + " left")
+		}
+	case proto.TypeWho:
+		m.addSystem(fmt.Sprintf("online in #%s: %s", f.Room, strings.Join(f.Users, ", ")))
+		if f.Room == m.room {
+			m.users = f.Users
+		}
+	case proto.TypeRooms:
+		m.rooms = f.Rooms
+		if m.state == stPicking {
+			m.selectFirstAllowed()
+			break
+		}
+		for _, r := range f.Rooms {
+			m.addSystem(m.roomLine(r))
+		}
+	case proto.TypeError:
+		msg := proto.Sanitize(f.Error)
+		switch {
+		case m.state == stHandshake:
+			m.end("server refused: " + msg)
+		case f.Code == proto.CodeRemoved:
+			m.room, m.users = "", nil
+			m.state = stPicking
+			m.pickErr = msg
+			m.send(proto.Frame{Type: proto.TypeRooms})
+		case m.state == stPicking:
+			m.pickErr = msg
+		default:
+			m.addError(msg)
+		}
+	}
+	return nil
+}
+
+func (m *model) handleP2PFrame(f proto.Frame) tea.Cmd {
+	switch f.Type {
+	case proto.TypeHello:
+		if f.Proto != proto.Version {
+			m.end(fmt.Sprintf("peer speaks protocol %d, we speak %d", f.Proto, proto.Version))
+			return nil
+		}
+		if !proto.ValidUsername(f.User) {
+			m.end("peer sent an invalid username")
+			return nil
+		}
+		m.peer = f.User
+		m.state = stChat
+		m.addSystem(fmt.Sprintf("connected to %s · peer key %s", m.peer, m.conn.PeerKey.ShortString()))
+		m.addSystem("this chat is ephemeral: nothing is stored, it ends when either side quits")
+	case proto.TypeMsg:
+		if m.peer == "" || f.Msg == nil {
+			return nil
+		}
+		body := proto.Sanitize(f.Msg.Body)
+		if body == "" || (m.o.MaxMessageSize > 0 && len(body) > m.o.MaxMessageSize) {
+			return nil
+		}
+		m.addMsg(proto.Message{From: m.peer, Body: body, TS: f.Msg.TS})
+	}
+	return nil
+}
+
+func (m *model) selectFirstAllowed() {
+	for i, r := range m.rooms {
+		if r.Allowed {
+			m.pick = i
+			return
+		}
+	}
+	m.pick = 0
+}
+
+func (m *model) roomByName(name string) (proto.RoomInfo, bool) {
+	for _, r := range m.rooms {
+		if r.Name == name {
+			return r, true
+		}
+	}
+	return proto.RoomInfo{}, false
+}
+
+func (m *model) roomSummary(name string) string {
+	r, ok := m.roomByName(name)
+	if !ok {
+		return ""
+	}
+	return describeRoom(r, false)
+}
+
+func describeRoom(r proto.RoomInfo, online bool) string {
+	parts := []string{r.Access}
+	if r.Storage == "persistent" {
+		if r.MaxMessages > 0 {
+			parts = append(parts, fmt.Sprintf("persistent (last %d)", r.MaxMessages))
+		} else {
+			parts = append(parts, "persistent (unlimited)")
+		}
+	} else {
+		parts = append(parts, "ephemeral")
+	}
+	parts = append(parts, fmt.Sprintf("max %dB", r.MaxMessageSize))
+	if online {
+		parts = append(parts, fmt.Sprintf("%d online", r.Online))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (m *model) roomLine(r proto.RoomInfo) string {
+	s := fmt.Sprintf("#%s — %s", r.Name, describeRoom(r, true))
+	if !r.Allowed {
+		s += " [no access]"
+	}
+	if d := proto.Sanitize(r.Description); d != "" {
+		s += " — " + d
+	}
+	return s
+}
+
+// --- entries & rendering ---
+
+func (m *model) addMsg(msg proto.Message) {
+	m.entries = append(m.entries, entry{kind: kindMsg, ts: msg.TS, from: proto.Sanitize(msg.From), body: proto.Sanitize(msg.Body)})
+	m.refresh(false)
+}
+
+func (m *model) addSystem(s string) {
+	m.entries = append(m.entries, entry{kind: kindSystem, ts: time.Now(), body: s})
+	m.refresh(false)
+}
+
+func (m *model) addError(s string) {
+	m.entries = append(m.entries, entry{kind: kindError, ts: time.Now(), body: s})
+	m.refresh(false)
+}
+
+var (
+	styleHeader = lipgloss.NewStyle().Bold(true).Reverse(true)
+	styleTime   = lipgloss.NewStyle().Faint(true)
+	styleSystem = lipgloss.NewStyle().Faint(true).Italic(true)
+	styleError  = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	styleSep    = lipgloss.NewStyle().Faint(true)
+	styleSel    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("12"))
+	styleDim    = lipgloss.NewStyle().Faint(true)
+	styleAddr   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("10"))
+	nameColors  = []string{"1", "2", "3", "4", "5", "6", "9", "10", "11", "12", "13", "14"}
+)
+
+func nameStyle(name string) lipgloss.Style {
+	h := fnv.New32a()
+	h.Write([]byte(name))
+	return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(nameColors[h.Sum32()%uint32(len(nameColors))]))
+}
+
+func (m *model) refresh(force bool) {
+	atBottom := m.vp.AtBottom()
+	w := max(10, m.width)
+	var b strings.Builder
+	for i, e := range m.entries {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		ts := styleTime.Render(e.ts.Local().Format("15:04"))
+		var line string
+		switch e.kind {
+		case kindMsg:
+			line = ts + " " + nameStyle(e.from).Render(e.from) + ": " + e.body
+		case kindSystem:
+			line = ts + " " + styleSystem.Render("* "+e.body)
+		case kindError:
+			line = ts + " " + styleError.Render("! "+e.body)
+		}
+		b.WriteString(lipgloss.NewStyle().Width(w).Render(line))
+	}
+	m.vp.SetContent(b.String())
+	if atBottom || force {
+		m.vp.GotoBottom()
+	}
+}
+
+func (m *model) View() string {
+	if m.width == 0 {
+		return ""
+	}
+	switch m.state {
+	case stConnecting, stHandshake:
+		return m.viewConnecting()
+	case stPicking:
+		return m.viewPicker()
+	case stEnded:
+		if !m.wasChat {
+			return m.viewEnded()
+		}
+	}
+	footer := m.input.View()
+	if m.state == stEnded {
+		footer = styleDim.Render("  chat ended · press q or enter to exit")
+	}
+	return m.header() + "\n" + m.vp.View() + "\n" + styleSep.Render(strings.Repeat("─", m.width)) + "\n" + footer
+}
+
+func (m *model) header() string {
+	var s string
+	if m.o.Mode == ModeP2P {
+		s = fmt.Sprintf(" tschat p2p │ %s ⇄ %s │ peer key %s ", m.o.User, m.peer, m.conn.PeerKey.ShortString())
+	} else {
+		s = fmt.Sprintf(" tschat │ #%s │ %s │ %d online: %s ", m.room, m.o.User, len(m.users), strings.Join(m.users, ", "))
+	}
+	return styleHeader.Render(padTrunc(s, m.width))
+}
+
+func padTrunc(s string, w int) string {
+	r := []rune(s)
+	if len(r) > w {
+		if w > 1 {
+			return string(r[:w-1]) + "…"
+		}
+		return string(r[:w])
+	}
+	return s + strings.Repeat(" ", w-len(r))
+}
+
+func (m *model) viewConnecting() string {
+	var b strings.Builder
+	b.WriteString(styleHeader.Render(padTrunc(" tschat ", m.width)) + "\n\n")
+	b.WriteString("  " + m.status.Text + "\n")
+	if m.status.Addr != "" {
+		b.WriteString("\n  Share this address with the person you want to chat with:\n\n")
+		b.WriteString(lipgloss.NewStyle().Width(m.width).PaddingLeft(2).Render(styleAddr.Render(m.status.Addr)) + "\n\n")
+		b.WriteString(styleDim.Render("  Treat it like a password: the first person to connect with it gets the chat.") + "\n")
+	}
+	b.WriteString("\n" + styleDim.Render("  esc / ctrl+c to cancel"))
+	return b.String()
+}
+
+func (m *model) viewPicker() string {
+	var b strings.Builder
+	b.WriteString(styleHeader.Render(padTrunc(" tschat │ "+m.o.User+" │ select a room ", m.width)) + "\n\n")
+	if len(m.rooms) == 0 {
+		b.WriteString("  no rooms available\n")
+	}
+	nameW := 0
+	for _, r := range m.rooms {
+		nameW = max(nameW, len(r.Name)+1)
+	}
+	for i, r := range m.rooms {
+		cursor := "  "
+		name := fmt.Sprintf("%-*s", nameW, "#"+r.Name)
+		info := describeRoom(r, true)
+		if !r.Allowed {
+			info += " · no access"
+		}
+		line := name + "  " + info
+		switch {
+		case i == m.pick && r.Allowed:
+			cursor = "> "
+			line = styleSel.Render(line)
+		case i == m.pick:
+			cursor = "> "
+			line = styleDim.Render(line)
+		case !r.Allowed:
+			line = styleDim.Render(line)
+		}
+		b.WriteString(" " + cursor + line + "\n")
+		pad := strings.Repeat(" ", nameW+5)
+		if d := proto.Sanitize(r.Description); d != "" {
+			b.WriteString(pad + styleDim.Render(d) + "\n")
+		}
+		if len(r.Members) > 0 {
+			b.WriteString(pad + styleDim.Render("members: "+strings.Join(r.Members, ", ")) + "\n")
+		}
+	}
+	if m.pickErr != "" {
+		b.WriteString("\n  " + styleError.Render(m.pickErr) + "\n")
+	}
+	b.WriteString("\n" + styleDim.Render("  ↑/↓ select · enter join · q quit"))
+	return b.String()
+}
+
+func (m *model) viewEnded() string {
+	var b strings.Builder
+	b.WriteString(styleHeader.Render(padTrunc(" tschat ", m.width)) + "\n\n")
+	b.WriteString(lipgloss.NewStyle().Width(m.width).PaddingLeft(2).Render(m.err) + "\n\n")
+	b.WriteString(styleDim.Render("  press q or enter to exit"))
+	return b.String()
+}
+
+func appendUnique(s []string, v string) []string {
+	for _, x := range s {
+		if x == v {
+			return s
+		}
+	}
+	return append(s, v)
+}
+
+func remove(s []string, v string) []string {
+	out := s[:0]
+	for _, x := range s {
+		if x != v {
+			out = append(out, x)
+		}
+	}
+	return out
+}

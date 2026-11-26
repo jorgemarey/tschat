@@ -69,7 +69,7 @@ kill -HUP <pid>    # reload users/rooms
   If you've scrolled up, new messages show a "↓ N new messages" marker.
 - The mouse is not captured by default, so normal text selection works.
   `--mouse` (or `/mouse` while chatting) turns on wheel scrolling; hold Shift to select text.
-- Commands: `/join <room>`, `/rooms`, `/who [room]`, `/send <path>`, `/get <n>`, `/mouse`,
+- Commands: `/join <room>`, `/rooms`, `/who [room]`, `/send <path>`, `/get <n>`, `/view <n>`, `/mouse`,
   `/help`, `/quit`. `/help` (or `?` in the room picker) opens a panel with every command
   and key. Start a message with `//` to send a literal `/`.
 
@@ -93,6 +93,24 @@ kill -HUP <pid>    # reload users/rooms
   Nothing is stored anywhere. `--max-attachment-size` (default 25 MB) limits what you
   send and receive.
 - Over tailcat's public relays (when no direct path is found), large files are slow.
+
+## Images
+
+- In terminals with the kitty graphics protocol (kitty, Ghostty, Rex, …), image attachments
+  show `/view N`. That opens the image full screen, scaled to fit with its aspect ratio
+  kept. In the viewer, `←`/`→` move to the previous/next image in the conversation, `g`
+  saves it to Downloads, and `Esc` goes back to the chat.
+- `/view` fetches the image into memory only; nothing is written to disk unless you press
+  `g` or use `/get`. The last 3 viewed images stay cached.
+- In other terminals the attachment just says it's an image, with `/get N` to download it.
+- `--images auto|kitty|off` (or `$TSCHAT_IMAGES`). `auto` asks the terminal at startup
+  whether it supports kitty graphics. Use `kitty` to force it if detection fails.
+- Supported formats: PNG, JPEG, GIF (first frame) and WebP, detected from the file's
+  contents. Images over 50 megapixels are refused before decoding. The image is
+  re-encoded before it's sent to the terminal, so the received bytes never reach the
+  terminal directly.
+- Inside tmux, `auto` detects no support (tmux doesn't pass the graphics protocol
+  through), so images fall back to `/get`.
 
 ## Notifications
 

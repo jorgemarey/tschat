@@ -14,6 +14,7 @@ import (
 
 	"github.com/jorgemarey/tschat/internal/client"
 	"github.com/jorgemarey/tschat/internal/files"
+	"github.com/jorgemarey/tschat/internal/images"
 	"github.com/jorgemarey/tschat/internal/proto"
 )
 
@@ -31,14 +32,19 @@ const (
 
 // attachment is a file shown in the conversation.
 type attachment struct {
-	n      int // short number for /get
-	info   proto.FileInfo
-	own    bool
-	tooBig bool // over our receive limit
-	state  attState
-	done   int64 // bytes transferred
-	path   string
-	err    string
+	n        int // short number for /get
+	info     proto.FileInfo
+	own      bool
+	tooBig   bool // over our receive limit
+	image    bool // looks like an image (by name; content is checked on view)
+	viewable bool // image and the terminal can display it
+	from     string
+	ts       time.Time
+	state    attState
+	done     int64 // bytes transferred
+	path     string
+	err      string
+	data     []byte // cached contents while recently viewed
 }
 
 // status is the line shown under the file name in its bubble.
@@ -68,7 +74,17 @@ func (a *attachment) status() string {
 	if a.tooBig {
 		return size + " · over your size limit"
 	}
+	if a.viewable {
+		return fmt.Sprintf("%s · /view %d · %s", size, a.n, get)
+	}
+	if a.image {
+		return "image · " + size + " · " + get + " to download"
+	}
 	return size + " · " + get
+}
+
+func protoGet(id string) proto.Frame {
+	return proto.Frame{Type: proto.TypeGet, File: &proto.FileInfo{ID: id}}
 }
 
 func tildePath(p string) string {
@@ -163,7 +179,8 @@ func parsePathArg(s string) string {
 // addAttachment registers a file shown in the conversation.
 func (m *model) addAttachment(fi proto.FileInfo, own bool) *attachment {
 	m.nextAtt++
-	a := &attachment{n: m.nextAtt, info: fi, own: own}
+	a := &attachment{n: m.nextAtt, info: fi, own: own, image: images.LooksLikeImage(fi.Name)}
+	a.viewable = a.image && m.o.Images
 	if !own && m.o.MaxAttachment > 0 && fi.Size > m.o.MaxAttachment {
 		a.tooBig = true
 	}
@@ -303,11 +320,18 @@ func (m *model) handleTransfer(msg tea.Msg) {
 		m.addEntry(pm, a)
 
 	case progressMsg:
+		if v := m.viewer; v != nil && v.loading && v.att.info.ID == msg.fileID {
+			v.done = msg.done
+		}
 		if a := m.attByID[msg.fileID]; a != nil {
-			a.done = msg.done
-			if a.own && a.state == attOffered {
+			switch {
+			case a.state == attDownloading || a.state == attSending:
+			case a.own && a.state == attOffered:
 				a.state = attSending
+			default:
+				return // a /view fetch: not shown in the bubble
 			}
+			a.done = msg.done
 			m.refresh(false)
 		}
 

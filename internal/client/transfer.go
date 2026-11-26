@@ -1,9 +1,11 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -121,26 +123,62 @@ func Upload(ctx context.Context, chat *Conn, user, room string, lf LocalFile, ca
 // Download fetches file fi (by ID) into dir and returns the saved path. It
 // works against a hub and, in p2p, against the host.
 func Download(ctx context.Context, chat *Conn, user string, fi proto.FileInfo, dir string, max int64, progress files.Progress) (string, error) {
+	var path string
+	err := download(ctx, chat, user, fi, max, func(r io.Reader) error {
+		var err error
+		path, err = files.Receive(r, dir, fi.Name, fi.Size, fi.SHA256, progress)
+		return err
+	})
+	return path, err
+}
+
+// Fetch is like Download but returns the file's contents instead of saving
+// them (for viewing images).
+func Fetch(ctx context.Context, chat *Conn, user string, fi proto.FileInfo, max int64, progress files.Progress) ([]byte, error) {
+	var data []byte
+	err := download(ctx, chat, user, fi, max, func(r io.Reader) error {
+		var err error
+		data, err = readVerified(r, fi, progress)
+		return err
+	})
+	return data, err
+}
+
+func download(ctx context.Context, chat *Conn, user string, fi proto.FileInfo, max int64, receive func(io.Reader) error) error {
+	if max > 0 && fi.Size > max {
+		return fmt.Errorf("file is %s; your limit is %s", files.HumanSize(fi.Size), files.HumanSize(max))
+	}
 	c, err := chat.OpenTransfer(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer c.Close()
 	if err := c.Send(proto.Frame{Type: proto.TypeDownload, Proto: proto.Version, User: user, File: &proto.FileInfo{ID: fi.ID}}); err != nil {
-		return "", err
+		return err
 	}
 	ready, err := recvReply(c, proto.TypeReady)
 	if err != nil {
-		return "", err
+		return err
 	}
 	got := ready.File
 	if got == nil || got.Size != fi.Size || got.SHA256 != fi.SHA256 {
-		return "", errors.New("the sender's file does not match what was announced")
+		return errors.New("the sender's file does not match what was announced")
 	}
-	if max > 0 && got.Size > max {
-		return "", fmt.Errorf("file is %s; your limit is %s", files.HumanSize(got.Size), files.HumanSize(max))
+	return receive(idleConn{c})
+}
+
+// readVerified reads exactly fi.Size bytes and checks their SHA-256.
+func readVerified(r io.Reader, fi proto.FileInfo, progress files.Progress) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.Grow(int(fi.Size))
+	sum, err := files.CopyN(&buf, r, fi.Size, progress)
+	if err != nil {
+		return nil, err
 	}
-	return files.Receive(idleConn{c}, dir, fi.Name, fi.Size, fi.SHA256, progress)
+	if sum != fi.SHA256 {
+		return nil, files.ErrChecksum
+	}
+	return buf.Bytes(), nil
 }
 
 // --- peer-to-peer ---
@@ -174,26 +212,36 @@ func (o *Offers) Get(id string) (LocalFile, bool) {
 // Wanted tracks files the p2p host has asked the joiner to push.
 type Wanted struct {
 	mu sync.Mutex
-	m  map[string]proto.FileInfo
+	m  map[string]want
 }
 
-// Add records that fi was requested.
-func (w *Wanted) Add(fi proto.FileInfo) {
+type want struct {
+	fi  proto.FileInfo
+	mem bool // keep in memory (viewing) instead of saving to disk
+}
+
+// Add records that fi was requested, to be saved to disk.
+func (w *Wanted) Add(fi proto.FileInfo) { w.add(fi, false) }
+
+// AddMem records that fi was requested, to be kept in memory.
+func (w *Wanted) AddMem(fi proto.FileInfo) { w.add(fi, true) }
+
+func (w *Wanted) add(fi proto.FileInfo, mem bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.m == nil {
-		w.m = map[string]proto.FileInfo{}
+		w.m = map[string]want{}
 	}
-	w.m[fi.ID] = fi
+	w.m[fi.ID] = want{fi: fi, mem: mem}
 }
 
 // take removes and returns the request for id.
-func (w *Wanted) take(id string) (proto.FileInfo, bool) {
+func (w *Wanted) take(id string) (want, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	fi, ok := w.m[id]
+	x, ok := w.m[id]
 	delete(w.m, id)
-	return fi, ok
+	return x, ok
 }
 
 // Push answers a p2p host's get request: the joiner opens a transfer
@@ -227,6 +275,7 @@ type HostTransferEvent struct {
 	FileID   string
 	Incoming bool   // the host received a file
 	Path     string // where an incoming file was saved
+	Data     []byte // an incoming file requested with Wanted.AddMem
 	Err      error
 }
 
@@ -272,13 +321,19 @@ func ServeHostTransfer(c *Conn, offers *Offers, wanted *Wanted, dir string, prog
 		if err := c.Send(proto.Frame{Type: proto.TypeReady}); err != nil {
 			return HostTransferEvent{FileID: id, Incoming: true, Err: err}
 		}
-		path, err := files.Receive(idleConn{c}, dir, want.Name, want.Size, want.SHA256, prog)
+		ev := HostTransferEvent{FileID: id, Incoming: true}
+		if want.mem {
+			ev.Data, err = readVerified(idleConn{c}, want.fi, prog)
+		} else {
+			ev.Path, err = files.Receive(idleConn{c}, dir, want.fi.Name, want.fi.Size, want.fi.SHA256, prog)
+		}
 		if err != nil {
 			c.Send(proto.ErrorFrame(proto.CodeBadFile, err.Error()))
-			return HostTransferEvent{FileID: id, Incoming: true, Err: err}
+			ev.Err = err
+			return ev
 		}
 		c.Send(proto.Frame{Type: proto.TypeDone})
-		return HostTransferEvent{FileID: id, Incoming: true, Path: path}
+		return ev
 	}
 	c.Send(proto.ErrorFrame(proto.CodeProto, "bad transfer request"))
 	return HostTransferEvent{Err: fmt.Errorf("unexpected %q request", req.Type)}

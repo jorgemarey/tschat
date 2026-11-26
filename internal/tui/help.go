@@ -29,6 +29,7 @@ func (m *model) helpSections() []struct {
 	cmds = append(cmds,
 		helpItem{"/send <path>", "send a file (drag it into the terminal to paste its path)"},
 		helpItem{"/get <n>", "download file number n into " + tildePath(m.o.DownloadDir)},
+		helpItem{"/view <n>", viewHelp(m.o.Images)},
 		helpItem{"/mouse", "toggle mouse capture (wheel scrolling vs. text selection)"},
 		helpItem{"/help", "show this help"},
 		helpItem{"/quit", "leave"},
@@ -39,6 +40,7 @@ func (m *model) helpSections() []struct {
 		{"alt+enter, ctrl+j", "new line"},
 		{"pgup / pgdn", "scroll"},
 		{"↑ ↓ home end", "scroll (when the input is empty)"},
+		{"← →  g  esc", "image viewer: previous/next, save, back to chat"},
 		{"esc", "close this help"},
 		{"ctrl+c", "quit"},
 	}
@@ -80,6 +82,13 @@ func (m *model) viewHelp() string {
 		Render(strings.Join(lines, "\n"))
 	header := styleHeader.Render(padTrunc(" tschat │ help ", m.width))
 	return header + "\n" + lipgloss.Place(m.width, max(1, m.height-1), lipgloss.Center, lipgloss.Center, box)
+}
+
+func viewHelp(supported bool) string {
+	if supported {
+		return "show image number n full screen"
+	}
+	return "show an image (needs a terminal with kitty graphics, e.g. kitty, Ghostty, Rex)"
 }
 
 func padRight(s string, w int) string {

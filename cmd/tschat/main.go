@@ -26,6 +26,7 @@ import (
 	"github.com/jorgemarey/tschat/internal/config"
 	"github.com/jorgemarey/tschat/internal/files"
 	"github.com/jorgemarey/tschat/internal/identity"
+	"github.com/jorgemarey/tschat/internal/images"
 	"github.com/jorgemarey/tschat/internal/notify"
 	"github.com/jorgemarey/tschat/internal/server"
 	"github.com/jorgemarey/tschat/internal/tui"
@@ -285,6 +286,7 @@ type clientFlags struct {
 	notifyWhen    *string
 	downloadDir   *string
 	maxAttachment *string
+	images        *string
 }
 
 func envOr(name, def string) string {
@@ -307,6 +309,7 @@ func addClientFlags(fs *flag.FlagSet) *clientFlags {
 		notifyWhen:    fs.String("notify-when", "unfocused", "notify when the terminal is: unfocused | always"),
 		downloadDir:   fs.String("download-dir", envOr("TSCHAT_DOWNLOAD_DIR", defaultDownloadDir()), "where /get saves files (default $TSCHAT_DOWNLOAD_DIR or ~/Downloads/tschat)"),
 		maxAttachment: fs.String("max-attachment-size", "25MB", "largest file to receive (and to send in p2p)"),
+		images:        fs.String("images", envOr("TSCHAT_IMAGES", "auto"), "show images with /view: auto (ask the terminal) | kitty | off (default $TSCHAT_IMAGES or auto)"),
 	}
 }
 
@@ -346,6 +349,15 @@ func (cf *clientFlags) tuiOptions(mode tui.Mode) (tui.Options, error) {
 	}
 	if o.DownloadDir, err = filepath.Abs(o.DownloadDir); err != nil {
 		return o, err
+	}
+	switch *cf.images {
+	case "auto":
+		o.Images = images.DetectKitty(500 * time.Millisecond)
+	case "kitty":
+		o.Images = true
+	case "off":
+	default:
+		return o, fmt.Errorf("-images %q: want auto, kitty or off", *cf.images)
 	}
 	return o, nil
 }

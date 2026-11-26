@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 
 	"github.com/jorgemarey/tschat/internal/client"
 	"github.com/jorgemarey/tschat/internal/files"
+	"github.com/jorgemarey/tschat/internal/images"
 	"github.com/jorgemarey/tschat/internal/notify"
 	"github.com/jorgemarey/tschat/internal/proto"
 )
@@ -61,12 +63,22 @@ type Options struct {
 	Notifier      *notify.Notifier // nil disables notifications
 	NotifyPreview bool             // include message text in notifications
 	NotifyAlways  bool             // notify even while the terminal has focus
+
+	Images   bool              // the terminal supports kitty graphics: enables /view
+	CellSize func() (w, h int) // terminal cell size in pixels (0, 0 if unknown)
+	Out      io.Writer         // terminal output for images; default os.Stdout
 }
 
 // Run runs the TUI until the user quits.
 func Run(o Options) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if o.Out == nil {
+		o.Out = os.Stdout
+	}
+	if o.CellSize == nil {
+		o.CellSize = images.CellSize
+	}
 	m := newModel(o, cancel)
 	m.ctx = ctx
 	opts := []tea.ProgramOption{tea.WithAltScreen(), tea.WithReportFocus()}
@@ -77,6 +89,7 @@ func Run(o Options) error {
 	m.prog = p
 	go m.connect(ctx)
 	_, err := p.Run()
+	m.clearImage()
 	cancel()
 	if m.conn != nil {
 		m.conn.Close()
@@ -146,6 +159,11 @@ type model struct {
 	nextUpload int
 	offers     client.Offers // p2p: files we offered
 	wanted     client.Wanted // p2p host: files we asked the joiner to push
+
+	// image viewer
+	viewer    *viewer
+	viewGen   int
+	viewCache []string // file IDs whose bytes are kept, oldest first
 
 	state   state
 	status  Status
@@ -280,7 +298,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.layout()
 		m.refresh(true)
-		return m, nil
+		return m, m.viewerResized()
+
+	case viewDataMsg, viewDecodedMsg, viewDrawMsg, viewSeqMsg:
+		return m, m.handleViewer(msg)
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -292,7 +313,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.focused = false
 		return m, nil
 
-	case uploadMsg, offerReadyMsg, progressMsg, transferDoneMsg, hostTransferMsg:
+	case hostTransferMsg:
+		if msg.Data != nil || (msg.Incoming && msg.Err != nil && m.viewer != nil && m.viewer.att.info.ID == msg.FileID && m.viewer.loading) {
+			return m, m.handleViewer(viewDataMsg{fileID: msg.FileID, data: msg.Data, err: msg.Err})
+		}
+		m.handleTransfer(msg)
+		return m, nil
+	case uploadMsg, offerReadyMsg, progressMsg, transferDoneMsg:
 		m.handleTransfer(msg)
 		return m, nil
 
@@ -371,6 +398,9 @@ func (m *model) quit() (tea.Model, tea.Cmd) {
 func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if k.Type == tea.KeyCtrlC {
 		return m.quit()
+	}
+	if m.viewer != nil {
+		return m, m.viewerKey(k)
 	}
 	if m.showHelp {
 		switch k.String() {
@@ -473,6 +503,8 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 			return m, m.cmdSend(strings.TrimSpace(strings.TrimPrefix(trimmed, cmd)))
 		case "/get", "/download":
 			return m, m.cmdGet(strings.Join(args, " "))
+		case "/view", "/v":
+			return m, m.cmdView(strings.Join(args, " "))
 		case "/mouse":
 			m.mouse = !m.mouse
 			if m.mouse {
@@ -741,6 +773,9 @@ func (m *model) addMsg(msg proto.Message) { m.addEntry(msg, nil) }
 
 func (m *model) addEntry(msg proto.Message, a *attachment) {
 	from := proto.Sanitize(msg.From)
+	if a != nil {
+		a.from, a.ts = from, msg.TS
+	}
 	m.entries = append(m.entries, entry{kind: kindMsg, ts: msg.TS, from: from, body: proto.Sanitize(msg.Body), att: a})
 	if from == m.o.User {
 		m.refresh(true) // sending jumps to the latest message
@@ -778,6 +813,9 @@ func (m *model) refresh(force bool) {
 func (m *model) View() string {
 	if m.width == 0 {
 		return ""
+	}
+	if m.viewer != nil {
+		return m.viewViewer()
 	}
 	if m.showHelp {
 		return m.viewHelp()

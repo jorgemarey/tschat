@@ -35,12 +35,103 @@ Quick-mode flags for `serve` (without `-c`): `-room`, `-access open|invite`,
 
 ## Configured hub
 
-See [`examples/rooms.hcl`](examples/rooms.hcl).
-
 ```sh
-tschat serve -c examples/rooms.hcl
-kill -HUP <pid>    # reload users/rooms
+tschat serve -c tschat.hcl
+kill -HUP <pid>    # reload users and rooms without restarting
 ```
+
+An example for a small team: a stable address, persistent storage in SQLite, an open
+lobby, an invite-only room with history, and a room without files.
+
+```hcl
+# tschat.hcl
+server {
+  key_file = "./data/server.key"   # stable address; created on first start
+
+  max_message_size    = 4096       # bytes, default for every room
+  history_on_join     = 100        # messages sent when someone joins a room
+  messages_per_second = 5          # per-connection rate limit
+  burst               = 10
+
+  storage "sqlite" {               # "none" (stateless), "bolt" or "sqlite"
+    path = "./data/tschat.sqlite"
+  }
+
+  attachments {
+    max_size     = "25MB"          # default per-file limit for rooms
+    memory_limit = "200MB"         # files of ephemeral rooms, kept in memory
+    dir          = "./data/files"  # files of persistent rooms
+  }
+}
+
+# Reserve usernames for keys (from `tschat id`); invite lists refer to these.
+user "alice" { key = "nodekey:0000000000000000000000000000000000000000000000000000000000000000" }
+user "bob"   { key = "nodekey:1111111111111111111111111111111111111111111111111111111111111111" }
+user "carol" { key = "nodekey:2222222222222222222222222222222222222222222222222222222222222222" }
+
+# Anyone with the address can join; nothing is kept after a restart.
+room "lobby" {
+  description = "Say hi"
+}
+
+# Members only, history kept on disk (the newest 5000 messages).
+room "team" {
+  description         = "Core team"
+  access              = "invite"
+  members             = ["alice", "bob", "carol"]
+  storage             = "persistent"
+  max_messages        = 5000
+  max_attachment_size = "100MB"
+}
+
+# Persistent but text only.
+room "announcements" {
+  description  = "Release notes and news"
+  storage      = "persistent"
+  max_messages = 0                 # 0 = keep everything
+  attachments  = false
+}
+```
+
+A fully stateless hub (nothing is ever written to disk, new address every run) only needs
+rooms:
+
+```hcl
+room "general" {}
+
+room "private" {
+  access  = "invite"
+  members = ["alice"]
+}
+
+user "alice" { key = "nodekey:0000000000000000000000000000000000000000000000000000000000000000" }
+```
+
+Every option, with its default:
+
+| Block | Option | Default | Meaning |
+|---|---|---|---|
+| `server` | `key_file` | none (new address each run) | Server key; created if missing, unless storage is `none` |
+| | `port` | `7777` | tailcat port clients dial |
+| | `max_message_size` | `4096` | Bytes per message, default for rooms |
+| | `history_on_join` | `50` | Messages sent when joining a room |
+| | `messages_per_second`, `burst` | `5`, `10` | Per-connection rate limit |
+| `server.storage "<type>"` | `path` | `tschat.db` / `tschat.sqlite` | `none`, `bolt` or `sqlite` (default `none`) |
+| `server.attachments` | `enabled` | `true` | Default for rooms |
+| | `max_size` | `25MB` | Default per-file limit |
+| | `memory_limit` | `100MB` | In-memory files (ephemeral rooms, stateless mode); oldest dropped first |
+| | `dir` | `<db dir>/files` | Files of persistent rooms |
+| `user "<name>"` | `key` | (required) | `nodekey:...` from `tschat id` |
+| `room "<name>"` | `description` | empty | Shown in the room picker |
+| | `access` | `open` | `open` or `invite` |
+| | `members` | empty | Usernames from `user` blocks (invite rooms only) |
+| | `storage` | `ephemeral` | `ephemeral` or `persistent` (needs a storage backend) |
+| | `max_messages` | `0` | Messages kept; `0` = unlimited. Pruned messages' files are deleted |
+| | `max_message_size` | server value | Per-room override |
+| | `attachments` | server value | Allow files in this room |
+| | `max_attachment_size` | server value | Per-room file limit |
+
+Another commented example is in [`examples/rooms.hcl`](examples/rooms.hcl).
 
 ## Identities and access
 

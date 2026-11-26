@@ -1,6 +1,9 @@
 package config
 
 import (
+	"fmt"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -84,5 +87,23 @@ func TestExampleConfig(t *testing.T) {
 	}
 	if len(c.Rooms) != 2 || len(c.Users) != 2 || c.Server.Storage.Type != BackendBolt {
 		t.Fatalf("unexpected example config: %+v", c)
+	}
+}
+
+// TestReadmeExamples parses every ```hcl block in the README, so the
+// documented examples cannot go stale.
+func TestReadmeExamples(t *testing.T) {
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := regexp.MustCompile("(?s)```hcl\n(.*?)```").FindAllStringSubmatch(string(readme), -1)
+	if len(blocks) < 2 {
+		t.Fatalf("found %d hcl blocks in the README", len(blocks))
+	}
+	for i, b := range blocks {
+		if _, err := Parse([]byte(b[1]), fmt.Sprintf("README block %d", i+1)); err != nil {
+			t.Errorf("README hcl block %d: %v", i+1, err)
+		}
 	}
 }

@@ -41,6 +41,13 @@ func (m *model) helpSections() []struct {
 		{"esc", "close this help"},
 		{"ctrl+c", "quit"},
 	}
+	if m.o.Mode == ModeHub {
+		keys = append(keys[:5:5], append([]helpItem{
+			{"alt+↑ alt+↓", "previous / next room"},
+			{"alt+1 … alt+9", "go to room 1-9 (numbered in the sidebar)"},
+			{"ctrl+b", "show or hide the room list"},
+		}, keys[5:]...)...)
+	}
 	return []section{{"Commands", cmds}, {"Keys", keys}}
 }
 

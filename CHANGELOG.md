@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-26
+
+### Breaking changes
+
+- **Protocol version 2.** Clients, hubs and p2p peers must all be on 0.2.0; a 0.1.0 client or peer is refused with "unsupported protocol version".
+- **The room picker is gone.** `join` opens the first room you can access (in config order), or the one given with `-r`.
+- **No more "joined" / "left" lines** in the conversation. Who is online is shown in the header and by `/who`.
+
+### Added
+
+- **Room sidebar** in hub mode, with each room's unread count and last message. You are in every room you have access to at once; rooms without access are never listed.
+  - Switch rooms with `alt+↑`/`alt+↓`, `alt+1` … `alt+9`, `/join` or a click (with `--mouse`). Switching is instant, using cached messages.
+  - `/sidebar` or `ctrl+b` shows and hides it. Shown by default on terminals at least 80 columns wide. While hidden, the header shows the unread count in other rooms.
+- **Notifications from every room**, and `/mute [room]` to silence one for the session. Muted rooms still count unread messages.
+- **"Here" presence:** the header, `/who` and the sidebar show who is viewing a room, not only who is online. Hubs can turn this off with `show_active_room = false`.
+
+### Changed
+
+- **Rooms are listed in config file order** instead of alphabetically.
+- **The hub's per-client send queue holds 1024 frames** (was 256), since every client now gets traffic from all its rooms.
+
+### Fixed
+
+- **bolt and SQLite create their database's directory** if it doesn't exist, e.g. `path = "./data/tschat.sqlite"` without a `key_file` in the same directory.
+
 ## [0.1.0] - 2026-11-26
 
 The first release: a terminal chat over [tailcat](https://github.com/tailscale/tailcat), with no Tailscale account, tailnet or root needed.
@@ -41,4 +66,6 @@ The first release: a terminal chat over [tailcat](https://github.com/tailscale/t
 - **Commands:** `tschat id` prints your public key, `tschat genkey` creates a server key, and `tschat version` prints the version.
 - **Release binaries** for linux, windows and darwin (amd64 and arm64), and a container image at `ghcr.io/jorgemarey/tschat` (amd64 and arm64).
 
+[Unreleased]: https://github.com/jorgemarey/tschat/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jorgemarey/tschat/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jorgemarey/tschat/releases/tag/v0.1.0

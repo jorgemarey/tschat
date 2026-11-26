@@ -40,6 +40,7 @@ type attachment struct {
 	viewable bool // image and the terminal can display it
 	from     string
 	ts       time.Time
+	room     string // hub: the room it was posted in
 	state    attState
 	done     int64 // bytes transferred
 	path     string
@@ -261,6 +262,9 @@ func (m *model) cmdGet(arg string) tea.Cmd {
 	a.state, a.done, a.err = attDownloading, 0, ""
 	m.refresh(false)
 	dir := m.downloadDir()
+	if a.room != "" {
+		dir = filepath.Join(m.o.DownloadDir, files.SanitizeName(a.room))
+	}
 	fi := a.info
 
 	if m.o.Mode == ModeP2P && !m.conn.CanDial() {
@@ -415,7 +419,7 @@ func (m *model) uploadLines() []string {
 		if u.size > 0 {
 			s = fmt.Sprintf("↑ %s · %d%% of %s", u.name, u.sent*100/u.size, files.HumanSize(u.size))
 		}
-		out = append(out, styleNotice.Render(padTrunc(" "+s, m.width)))
+		out = append(out, styleNotice.Render(padTrunc(" "+s, m.chatWidth())))
 		if len(out) == 3 {
 			break
 		}

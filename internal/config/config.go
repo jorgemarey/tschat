@@ -56,6 +56,9 @@ type Config struct {
 	Server Server
 	Users  map[string]key.NodePublic // username → key
 	Rooms  map[string]*Room
+	// Order lists room names in the order they appear in the config file.
+	// Rooms missing from it are listed after, sorted by name.
+	Order []string
 }
 
 // Server holds server-wide settings.
@@ -68,6 +71,8 @@ type Server struct {
 	Burst             int
 	Storage           Storage
 	Attachments       Attachments
+	// ShowActiveRoom shares which room each user is viewing ("here").
+	ShowActiveRoom bool
 }
 
 // Attachments holds server-wide attachment settings.
@@ -154,14 +159,24 @@ func (c *Config) MaxFrame() int {
 	return proto.MaxFrameFor(m)
 }
 
-// RoomNames returns the room names sorted.
+// RoomNames returns the room names in config file order.
 func (c *Config) RoomNames() []string {
 	names := make([]string, 0, len(c.Rooms))
-	for n := range c.Rooms {
-		names = append(names, n)
+	seen := map[string]bool{}
+	for _, n := range c.Order {
+		if _, ok := c.Rooms[n]; ok && !seen[n] {
+			names = append(names, n)
+			seen[n] = true
+		}
 	}
-	sort.Strings(names)
-	return names
+	var rest []string
+	for n := range c.Rooms {
+		if !seen[n] {
+			rest = append(rest, n)
+		}
+	}
+	sort.Strings(rest)
+	return append(names, rest...)
 }
 
 // --- HCL schema ---
@@ -179,6 +194,7 @@ type fileServer struct {
 	HistoryOnJoin     *int             `hcl:"history_on_join,optional"`
 	MessagesPerSecond *float64         `hcl:"messages_per_second,optional"`
 	Burst             *int             `hcl:"burst,optional"`
+	ShowActiveRoom    *bool            `hcl:"show_active_room,optional"`
 	Storage           *fileStorage     `hcl:"storage,block"`
 	Attachments       *fileAttachments `hcl:"attachments,block"`
 }
@@ -263,6 +279,7 @@ func (fc *fileConfig) build() (*Config, error) {
 			MessagesPerSecond: deref(fs.MessagesPerSecond, DefaultMessagesPerSecond),
 			Burst:             deref(fs.Burst, DefaultBurst),
 			Storage:           Storage{Type: BackendNone},
+			ShowActiveRoom:    deref(fs.ShowActiveRoom, true),
 		},
 		Users: map[string]key.NodePublic{},
 		Rooms: map[string]*Room{},
@@ -325,6 +342,7 @@ func (fc *fileConfig) build() (*Config, error) {
 			}
 		}
 		c.Rooms[r.Name] = room
+		c.Order = append(c.Order, r.Name)
 	}
 	if err := c.Validate(); err != nil {
 		return nil, err

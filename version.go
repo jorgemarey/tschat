@@ -70,7 +70,7 @@ func Commit() string {
 }
 
 // Full returns the full version line, e.g.
-// "tschat v0.1.0 (protocol 1, go1.27.4, commit abc1234)".
+// "tschat v0.2.0 (protocol 2, go1.27.4, commit abc1234)".
 func Full() string {
 	parts := []string{fmt.Sprintf("protocol %d", proto.Version), runtime.Version()}
 	if c := Commit(); c != "" {

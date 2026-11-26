@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,8 @@ func (c *testClient) send(f proto.Frame) {
 	}
 }
 
-func (c *testClient) recv() proto.Frame {
+// recvAny returns the next frame, whatever its type.
+func (c *testClient) recvAny() proto.Frame {
 	c.t.Helper()
 	c.c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	f, err := c.dec.Decode()
@@ -41,11 +43,32 @@ func (c *testClient) recv() proto.Frame {
 	return f
 }
 
+// recv returns the next frame that is not a presence update (those arrive
+// whenever anyone connects, disconnects or switches rooms).
+func (c *testClient) recv() proto.Frame {
+	c.t.Helper()
+	for {
+		if f := c.recvAny(); f.Type != proto.TypePresence {
+			return f
+		}
+	}
+}
+
 // recvType reads frames until one of type typ arrives.
 func (c *testClient) recvType(typ string) proto.Frame {
 	c.t.Helper()
 	for {
-		if f := c.recv(); f.Type == typ {
+		if f := c.recvAny(); f.Type == typ {
+			return f
+		}
+	}
+}
+
+// recvPresence reads frames until a presence update for room satisfies ok.
+func (c *testClient) recvPresence(room string, ok func(proto.Frame) bool) proto.Frame {
+	c.t.Helper()
+	for {
+		if f := c.recvType(proto.TypePresence); f.Room == room && ok(f) {
 			return f
 		}
 	}
@@ -105,9 +128,9 @@ func TestOpenRoomChat(t *testing.T) {
 	if j.Type != proto.TypeJoined || len(j.History) != 1 || j.History[0].Body != "first" {
 		t.Fatalf("bob joined = %+v", j)
 	}
-	if p := alice.recv(); p.Type != proto.TypePresence || p.User != "bob" || p.Event != proto.EventJoin {
-		t.Fatalf("presence = %+v", p)
-	}
+	// Alice sees bob come online, then become "here" once he opens the room.
+	alice.recvPresence("general", func(p proto.Frame) bool { return slices.Contains(p.Users, "bob") })
+	alice.recvPresence("general", func(p proto.Frame) bool { return slices.Contains(p.Here, "bob") })
 
 	// Control characters are stripped; From is set by the server.
 	bob.send(proto.Frame{Type: proto.TypeSend, Body: "hi \x1b[31malice", User: "mallory"})
@@ -238,6 +261,16 @@ func TestReloadRevokes(t *testing.T) {
 	}
 	if f := alice.recv(); f.Code != proto.CodeRemoved {
 		t.Fatalf("after reload: %+v", f)
+	}
+	// The updated room list follows, without access to team.
+	rooms := alice.recv()
+	if rooms.Type != proto.TypeRooms {
+		t.Fatalf("expected rooms, got %+v", rooms)
+	}
+	for _, r := range rooms.Rooms {
+		if r.Name == "team" && r.Allowed {
+			t.Fatal("team still allowed after reload")
+		}
 	}
 	alice.send(proto.Frame{Type: proto.TypeSend, Body: "still here?"})
 	if f := alice.recv(); f.Code != proto.CodeNotJoined {

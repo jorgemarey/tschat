@@ -1,6 +1,13 @@
 // Package hub implements the tschat chat hub: rooms, sessions, access
 // control, history and broadcast. It is transport-agnostic: callers hand it
 // authenticated stream connections together with the peer's node key.
+//
+// Every session is subscribed to all rooms its user may access, so it gets
+// their messages and presence (for the sidebar's unread counts and
+// previews). One subscribed room is the session's active room: the one on
+// screen, where it sends messages.
+//
+// Lock order: room.sendMu before Hub.mu.
 package hub
 
 import (
@@ -26,7 +33,10 @@ import (
 const (
 	helloTimeout = 15 * time.Second
 	writeTimeout = 10 * time.Second
-	outQueueLen  = 256
+	// outQueueLen is how many frames may wait for a slow client before it
+	// is dropped. Sessions get traffic from every room they can access, so
+	// this allows for bursts across rooms.
+	outQueueLen = 1024
 )
 
 // Hub is a chat hub. Create one with New.
@@ -83,9 +93,13 @@ func New(cfg *config.Config, backend store.Store, log *slog.Logger) (*Hub, error
 		h.diskFiles = d
 	}
 	for name, rc := range cfg.Rooms {
-		h.rooms[name] = &room{name: name, cfg: rc, members: map[*session]struct{}{}}
+		h.rooms[name] = newRoom(name, rc)
 	}
 	return h, nil
+}
+
+func newRoom(name string, rc *config.Room) *room {
+	return &room{name: name, cfg: rc, members: map[*session]struct{}{}}
 }
 
 // AllowKey reports whether a client with key k may connect at all. It is
@@ -138,7 +152,8 @@ type session struct {
 	done      chan struct{}
 	closeOnce sync.Once
 
-	room *room // guarded by Hub.mu
+	subs   map[*room]struct{} // guarded by Hub.mu
+	active *room              // guarded by Hub.mu
 }
 
 func (s *session) close() {
@@ -229,25 +244,35 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn, k key.NodePublic) {
 		log:     log.With("user", hello.User),
 		out:     make(chan proto.Frame, outQueueLen),
 		done:    make(chan struct{}),
+		subs:    map[*room]struct{}{},
 	}
 	go s.writeLoop()
 	stop := context.AfterFunc(ctx, s.close)
 	defer stop()
 
+	// The welcome is queued before any message of the subscribed rooms
+	// can be, so the client always sees it first.
+	infos := h.roomInfos(k)
 	h.mu.Lock()
 	h.sessions[s] = struct{}{}
+	s.send(proto.Frame{Type: proto.TypeWelcome, User: s.user, Key: keyStr, Rooms: infos, ShowActive: h.cfg.Server.ShowActiveRoom})
+	for _, r := range h.subscribeAllowedLocked(s) {
+		h.broadcastPresenceLocked(r)
+	}
 	h.mu.Unlock()
 	s.log.Info("connected")
 	defer func() {
-		h.leaveRoom(s)
 		h.mu.Lock()
+		for r := range s.subs {
+			delete(r.members, s)
+			h.broadcastPresenceLocked(r)
+		}
+		s.subs, s.active = nil, nil
 		delete(h.sessions, s)
 		h.mu.Unlock()
 		s.close()
 		s.log.Info("disconnected")
 	}()
-
-	s.send(proto.Frame{Type: proto.TypeWelcome, User: s.user, Key: keyStr, Rooms: h.roomInfos(k)})
 
 	for {
 		f, err := dec.Decode()
@@ -261,6 +286,34 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn, k key.NodePublic) {
 			return
 		}
 		h.handle(s, f)
+	}
+}
+
+// subscribeAllowedLocked subscribes s to every room it may access and is
+// not yet subscribed to, returning those rooms. Hub.mu must be held.
+func (h *Hub) subscribeAllowedLocked(s *session) []*room {
+	var added []*room
+	for _, name := range h.cfg.RoomNames() {
+		r := h.rooms[name]
+		if _, ok := s.subs[r]; ok || !h.cfg.Allowed(r.cfg, s.key) {
+			continue
+		}
+		s.subs[r] = struct{}{}
+		r.members[s] = struct{}{}
+		added = append(added, r)
+	}
+	return added
+}
+
+// broadcastPresenceLocked tells r's subscribers who is online and who is
+// here. Hub.mu must be held.
+func (h *Hub) broadcastPresenceLocked(r *room) {
+	f := proto.Frame{Type: proto.TypePresence, Room: r.name, Users: roomUsers(r)}
+	if h.cfg.Server.ShowActiveRoom {
+		f.Here = roomHere(r)
+	}
+	for m := range r.members {
+		m.send(f)
 	}
 }
 
@@ -306,6 +359,7 @@ func (h *Hub) handle(s *session, f proto.Frame) {
 	}
 }
 
+// join makes name the session's active room and sends its history.
 func (h *Hub) join(s *session, name string) {
 	h.mu.RLock()
 	r := h.rooms[name]
@@ -324,51 +378,42 @@ func (h *Hub) join(s *session, name string) {
 		s.send(proto.ErrorFrame(proto.CodeForbidden, fmt.Sprintf("room %q is invite-only", name)))
 		return
 	}
+
+	// Holding sendMu, no message can be posted to r between reading the
+	// history and queueing the joined frame: the client sees every message
+	// exactly once, either in the history or after it.
+	r.sendMu.Lock()
+	defer r.sendMu.Unlock()
 	hist, err := h.storeFor(rc).History(name, histN)
 	if err != nil {
 		s.log.Error("loading history", "room", name, "err", err)
 	}
 
-	h.leaveRoom(s)
-	h.mu.Lock()
-	r.members[s] = struct{}{}
-	s.room = r
-	users := roomUsers(r)
-	for m := range r.members {
-		if m != s {
-			m.send(proto.Frame{Type: proto.TypePresence, Room: name, User: s.user, Event: proto.EventJoin})
-		}
-	}
-	h.mu.Unlock()
-	s.log.Info("joined", "room", name)
-	s.send(proto.Frame{Type: proto.TypeJoined, Room: name, History: hist, Users: users})
-}
-
-// leaveRoom removes s from its current room, if any, notifying the others.
-func (h *Hub) leaveRoom(s *session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.leaveRoomLocked(s)
-}
-
-func (h *Hub) leaveRoomLocked(s *session) {
-	r := s.room
-	if r == nil {
-		return
+	if _, ok := s.subs[r]; !ok {
+		s.subs[r] = struct{}{}
+		r.members[s] = struct{}{}
 	}
-	delete(r.members, s)
-	s.room = nil
-	if slices.Contains(roomUsers(r), s.user) {
-		return // the user is still present through another session
+	prev := s.active
+	s.active = r
+	f := proto.Frame{Type: proto.TypeJoined, Room: name, History: hist, Users: roomUsers(r)}
+	if h.cfg.Server.ShowActiveRoom {
+		f.Here = roomHere(r)
 	}
-	for m := range r.members {
-		m.send(proto.Frame{Type: proto.TypePresence, Room: r.name, User: s.user, Event: proto.EventLeave})
+	s.send(f)
+	s.log.Debug("active room", "room", name)
+	if h.cfg.Server.ShowActiveRoom && prev != r {
+		if prev != nil {
+			h.broadcastPresenceLocked(prev)
+		}
+		h.broadcastPresenceLocked(r)
 	}
 }
 
 func (h *Hub) post(s *session, body string) {
 	h.mu.RLock()
-	r := s.room
+	r := s.active
 	var rc *config.Room
 	if r != nil {
 		rc = r.cfg
@@ -397,8 +442,8 @@ func (h *Hub) post(s *session, body string) {
 	}
 }
 
-// postMessage stores m in r and broadcasts it to the room. Attachments of
-// messages pruned by the room's max_messages are deleted.
+// postMessage stores m in r and sends it to every subscriber. Attachments
+// of messages pruned by the room's max_messages are deleted.
 func (h *Hub) postMessage(r *room, m proto.Message) (proto.Message, error) {
 	h.mu.RLock()
 	rc := r.cfg
@@ -428,7 +473,7 @@ func (h *Hub) postMessage(r *room, m proto.Message) (proto.Message, error) {
 func (h *Hub) who(s *session, name string) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	r := s.room
+	r := s.active
 	if name != "" {
 		r = h.rooms[name]
 		if r == nil {
@@ -444,10 +489,15 @@ func (h *Hub) who(s *session, name string) {
 		s.send(proto.ErrorFrame(proto.CodeNotJoined, "join a room first or name one"))
 		return
 	}
-	s.send(proto.Frame{Type: proto.TypeWho, Room: r.name, Users: roomUsers(r)})
+	f := proto.Frame{Type: proto.TypeWho, Room: r.name, Users: roomUsers(r)}
+	if h.cfg.Server.ShowActiveRoom {
+		f.Here = roomHere(r)
+	}
+	s.send(f)
 }
 
-// roomUsers returns the sorted distinct usernames in r. Hub.mu must be held.
+// roomUsers returns the sorted distinct usernames subscribed to r: who is
+// online with access to it. Hub.mu must be held.
 func roomUsers(r *room) []string {
 	users := make([]string, 0, len(r.members))
 	for m := range r.members {
@@ -457,6 +507,21 @@ func roomUsers(r *room) []string {
 	return slices.Compact(users)
 }
 
+// roomHere returns the sorted distinct usernames whose active room is r.
+// Hub.mu must be held.
+func roomHere(r *room) []string {
+	var users []string
+	for m := range r.members {
+		if m.active == r {
+			users = append(users, m.user)
+		}
+	}
+	slices.Sort(users)
+	return slices.Compact(users)
+}
+
+// roomInfos describes every room for the user with key k, with the newest
+// message of each room the user may access (for sidebar previews).
 func (h *Hub) roomInfos(k key.NodePublic) []proto.RoomInfo {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -475,11 +540,19 @@ func (h *Hub) roomInfos(k key.NodePublic) []proto.RoomInfo {
 			Online:         len(roomUsers(r)),
 			Attachments:    rc.Attachments,
 		}
+		if h.cfg.Server.ShowActiveRoom {
+			ri.Here = len(roomHere(r))
+		}
 		if rc.Attachments {
 			ri.MaxAttachment = rc.MaxAttachment
 		}
 		if rc.Access == config.AccessInvite && ri.Allowed {
 			ri.Members = rc.Members
+		}
+		if ri.Allowed {
+			if last, err := h.storeFor(rc).History(name, 1); err == nil && len(last) == 1 {
+				ri.Last = &last[0]
+			}
 		}
 		out = append(out, ri)
 	}
@@ -487,21 +560,29 @@ func (h *Hub) roomInfos(k key.NodePublic) []proto.RoomInfo {
 }
 
 // Reload applies a new configuration. The storage backend cannot change.
-// Sessions that lose access are removed from rooms or disconnected.
+// Sessions are subscribed to rooms they gained access to and removed from
+// rooms they lost; they get an updated room list. Sessions whose key or
+// username is no longer valid are disconnected.
 func (h *Hub) Reload(cfg *config.Config) error {
 	var revoked []key.NodePublic
+	var updated []*session
 	h.mu.Lock()
 	if cfg.Server.Storage != h.cfg.Server.Storage || cfg.Server.Attachments.Dir != h.cfg.Server.Attachments.Dir {
 		h.mu.Unlock()
 		return errors.New("storage backend and attachments dir cannot change on reload; restart the server")
 	}
 	h.cfg = cfg
+	changed := map[*room]bool{}
 	for name, r := range h.rooms {
 		rc, ok := cfg.Rooms[name]
 		if !ok {
 			for m := range r.members {
-				m.room = nil
-				m.send(proto.ErrorFrame(proto.CodeRemoved, fmt.Sprintf("room %q was removed", name)))
+				delete(m.subs, r)
+				if m.active == r {
+					m.active = nil
+					m.send(proto.ErrorFrame(proto.CodeRemoved, fmt.Sprintf("room %q was removed", name)))
+				}
+				updated = append(updated, m)
 			}
 			delete(h.rooms, name)
 			continue
@@ -510,7 +591,7 @@ func (h *Hub) Reload(cfg *config.Config) error {
 	}
 	for name, rc := range cfg.Rooms {
 		if _, ok := h.rooms[name]; !ok {
-			h.rooms[name] = &room{name: name, cfg: rc, members: map[*session]struct{}{}}
+			h.rooms[name] = newRoom(name, rc)
 		}
 	}
 	for s := range h.sessions {
@@ -520,16 +601,44 @@ func (h *Hub) Reload(cfg *config.Config) error {
 		case !cfg.AllowKey(s.key):
 			revoked = append(revoked, s.key)
 			s.close()
+			continue
 		case configured && want != s.key, !configured && keyConfigured:
 			s.log.Info("disconnecting: username binding changed", "configured_as", other)
 			s.close()
-		case s.room != nil && !cfg.Allowed(s.room.cfg, s.key):
-			name := s.room.name
-			h.leaveRoomLocked(s)
-			s.send(proto.ErrorFrame(proto.CodeRemoved, fmt.Sprintf("you no longer have access to room %q", name)))
+			continue
+		}
+		touched := false
+		for r := range s.subs {
+			if cfg.Allowed(r.cfg, s.key) {
+				continue
+			}
+			delete(s.subs, r)
+			delete(r.members, s)
+			changed[r] = true
+			touched = true
+			if s.active == r {
+				s.active = nil
+				s.send(proto.ErrorFrame(proto.CodeRemoved, fmt.Sprintf("you no longer have access to room %q", r.name)))
+			}
+		}
+		for _, r := range h.subscribeAllowedLocked(s) {
+			changed[r] = true
+			touched = true
+		}
+		if touched {
+			updated = append(updated, s)
+		}
+	}
+	for r := range changed {
+		if _, ok := h.rooms[r.name]; ok {
+			h.broadcastPresenceLocked(r)
 		}
 	}
 	h.mu.Unlock()
+
+	for _, s := range slices.Compact(updated) {
+		s.send(proto.Frame{Type: proto.TypeRooms, Rooms: h.roomInfos(s.key)})
+	}
 	if h.OnRevoke != nil {
 		for _, k := range slices.Compact(revoked) {
 			h.OnRevoke(k)

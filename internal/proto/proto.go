@@ -1,14 +1,23 @@
 // Package proto defines the tschat wire protocol: newline-delimited JSON
 // frames exchanged over a single stream connection.
 //
-// Hub session:
+// Hub session. After the welcome the session is subscribed to every room
+// the user may access: it receives messages and presence for all of them.
+// One room at a time is active (the one on screen); sends go there.
 //
 //	client → hello{proto, user}
-//	server → welcome{user, key, rooms} | error (and close)
-//	client → join{room}            server → joined{room, history, users} | error
-//	client → send{body}            server → msg{msg} broadcast to the room
-//	client → who / rooms           server → who{room, users} / rooms{rooms}
-//	server → presence{room, user, event}, error{code, error}
+//	server → welcome{user, key, rooms, show_active} | error (and close)
+//	         rooms carry each room's last message and online counts
+//	client → join{room}            server → joined{room, history, users, here} | error
+//	         (sets the active room; history is sent on every join)
+//	client → send{body}            server → msg{msg} to everyone subscribed
+//	client → who / rooms           server → who{room, users, here} / rooms{rooms}
+//	server → presence{room, users, here} when who is online or here changes
+//	server → rooms{rooms} when access changes (config reload)
+//	server → error{code, error}
+//
+// "users" lists who is online with access to a room; "here" lists who has
+// it as their active room (only when the hub has show_active_room on).
 //
 // Peer-to-peer session: both sides send hello{proto, user}, then exchange
 // msg{msg} frames. The receiver always overrides msg.from with the peer's
@@ -40,7 +49,7 @@ import (
 )
 
 // Version is the protocol version spoken by this build.
-const Version = 1
+const Version = 2
 
 // Frame types.
 const (
@@ -61,12 +70,6 @@ const (
 	TypeReady    = "ready"
 	TypeDone     = "done"
 	TypeGet      = "get" // p2p: host asks the joiner to push an offered file
-)
-
-// Presence events.
-const (
-	EventJoin  = "join"
-	EventLeave = "leave"
 )
 
 // Error codes.
@@ -97,14 +100,17 @@ type Frame struct {
 	Key     string     `json:"key,omitempty"`
 	Room    string     `json:"room,omitempty"`
 	Body    string     `json:"body,omitempty"`
-	Event   string     `json:"event,omitempty"`
 	Msg     *Message   `json:"msg,omitempty"`
 	History []Message  `json:"history,omitempty"`
 	Rooms   []RoomInfo `json:"rooms,omitempty"`
 	Users   []string   `json:"users,omitempty"`
-	Code    string     `json:"code,omitempty"`
-	File    *FileInfo  `json:"file,omitempty"`
-	Error   string     `json:"error,omitempty"`
+	Here    []string   `json:"here,omitempty"`
+	// ShowActive (welcome) tells whether the hub shares which room each
+	// user is viewing; Here fields are only meaningful when it does.
+	ShowActive bool      `json:"show_active,omitempty"`
+	Code       string    `json:"code,omitempty"`
+	File       *FileInfo `json:"file,omitempty"`
+	Error      string    `json:"error,omitempty"`
 }
 
 // FileInfo describes an attachment.
@@ -137,7 +143,9 @@ type RoomInfo struct {
 	Attachments    bool     `json:"attachments"`
 	MaxAttachment  int64    `json:"max_attachment,omitempty"` // bytes
 	Allowed        bool     `json:"allowed"`                  // whether the requesting user may join
-	Online         int      `json:"online"`
+	Online         int      `json:"online"`                   // users online with access
+	Here           int      `json:"here,omitempty"`           // users viewing it (if shown)
+	Last           *Message `json:"last,omitempty"`           // newest message, for previews
 }
 
 // ErrorFrame builds an error frame.

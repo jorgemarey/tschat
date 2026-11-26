@@ -44,6 +44,8 @@ func (m *model) commands() []command {
 		{name: "/join", aliases: []string{"/j"}, args: "<room>", desc: "switch to another room", hubOnly: true, arg: argRoom},
 		{name: "/rooms", desc: "list rooms and their settings", hubOnly: true},
 		{name: "/who", args: "[room]", desc: "who is online", hubOnly: true, arg: argRoom},
+		{name: "/sidebar", desc: "show or hide the room list (ctrl+b)", hubOnly: true},
+		{name: "/mute", args: "[room]", desc: "mute or unmute a room's notifications", hubOnly: true, arg: argRoom},
 		{name: "/send", aliases: []string{"/file"}, args: "<path>", desc: "send a file (drag it into the terminal to paste its path)", arg: argPath},
 		{name: "/get", aliases: []string{"/download"}, args: "<n>", desc: "download file number n into " + tildePath(m.o.DownloadDir), arg: argFile},
 		{name: "/view", aliases: []string{"/v"}, args: "<n>", desc: viewHelp(m.o.Images), arg: argImage},
@@ -330,12 +332,12 @@ func (m *model) suggestionLines() []string {
 		if s.desc != "" {
 			line += "  " + styleDim.Render(s.desc)
 		}
-		out = append(out, truncateWidth(" "+line, m.width))
+		out = append(out, truncateWidth(" "+line, m.chatWidth()))
 	}
 	if len(m.sugg) > maxSuggestionsShown {
-		out = append(out, styleDim.Render(truncateWidth(fmt.Sprintf("   %d/%d · ↑↓ select · tab complete · esc close", m.suggSel+1, len(m.sugg)), m.width)))
+		out = append(out, styleDim.Render(truncateWidth(fmt.Sprintf("   %d/%d · ↑↓ select · tab complete · esc close", m.suggSel+1, len(m.sugg)), m.chatWidth())))
 	} else {
-		out = append(out, styleDim.Render(truncateWidth("   ↑↓ select · tab complete · esc close", m.width)))
+		out = append(out, styleDim.Render(truncateWidth("   ↑↓ select · tab complete · esc close", m.chatWidth())))
 	}
 	return out
 }

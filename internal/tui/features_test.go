@@ -44,15 +44,6 @@ func TestHelpOverlay(t *testing.T) {
 	if s := screen(p); strings.Contains(s, "/join") || !strings.Contains(s, "/send") {
 		t.Errorf("p2p help:\n%s", s)
 	}
-
-	// The picker opens it with '?'.
-	q := newModel(Options{Mode: ModeHub, User: "me"}, func() {})
-	q.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
-	q.state = stPicking
-	q.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
-	if !q.showHelp {
-		t.Error("? in the picker did not open help")
-	}
 }
 
 func fileMsg(from, name string, size int64) proto.Message {

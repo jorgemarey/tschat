@@ -16,9 +16,13 @@ import (
 func chatModel(t *testing.T, mouse bool) *model {
 	t.Helper()
 	m := newModel(Options{Mode: ModeHub, User: "me", Mouse: mouse}, func() {})
+	m.sidebarOn = false // these tests are about the conversation; see rooms_test.go
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
 	m.state = stHandshake
 	m.Update(frameMsg{proto.Frame{Type: proto.TypeWelcome, Rooms: []proto.RoomInfo{{Name: "general", Allowed: true, Access: "open", Storage: "ephemeral"}}}})
+	if f := <-m.outbox; f.Type != proto.TypeJoin || f.Room != "general" {
+		t.Fatalf("after welcome the client sent %+v, want join general", f)
+	}
 	m.Update(frameMsg{proto.Frame{Type: proto.TypeJoined, Room: "general", Users: []string{"me", "bob"}}})
 	if m.state != stChat {
 		t.Fatalf("state = %v, want chat", m.state)

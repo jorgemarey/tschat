@@ -240,6 +240,7 @@ func quickConfig(room, access, storage, dbPath string, maxMsgs, maxSize int, key
 			HistoryOnJoin:     config.DefaultHistoryOnJoin,
 			MessagesPerSecond: config.DefaultMessagesPerSecond,
 			Burst:             config.DefaultBurst,
+			ShowActiveRoom:    true,
 			Storage:           config.Storage{Type: storage, Path: dbPath},
 			Attachments: config.Attachments{
 				Enabled:     !att.disabled,

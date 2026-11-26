@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -110,7 +111,6 @@ type state int
 const (
 	stConnecting state = iota
 	stHandshake
-	stPicking
 	stChat
 	stEnded
 )
@@ -180,11 +180,17 @@ type model struct {
 	wasChat bool // ended while chatting: keep showing the conversation
 
 	// hub
-	room    string
-	rooms   []proto.RoomInfo
-	users   []string
-	pick    int
-	pickErr string
+	room           string                // active room
+	rooms          []proto.RoomInfo      // every room, as the hub lists them
+	roomStates     map[string]*roomState // rooms the user may access
+	users          []string              // active room: online
+	here           []string              // active room: viewing it
+	showActive     bool                  // the hub shares who is viewing which room
+	notes          []string              // errors to show once the next room opens
+	roomsRequested bool                  // /rooms was typed: print the answer
+	sidebarOn      bool
+	sidebarForced  bool     // shown although the terminal is narrow
+	sidebarRows    []string // room on each sidebar line (for clicks)
 	// p2p
 	peer string
 
@@ -217,21 +223,26 @@ func newModel(o Options, cancel context.CancelFunc) *model {
 		in.CharLimit = 0
 	}
 	return &model{
-		o:         o,
-		ctx:       context.Background(),
-		cancel:    cancel,
-		outbox:    make(chan proto.Frame, 64),
-		status:    Status{Text: "starting…"},
-		vp:        viewport.New(80, 20),
-		input:     in,
-		mouse:     o.Mouse,
-		focused:   true,
-		notifyOff: o.NotifyOff,
-		atts:      map[int]*attachment{},
-		attByID:   map[string]*attachment{},
-		uploads:   map[int]*upload{},
+		o:          o,
+		ctx:        context.Background(),
+		cancel:     cancel,
+		outbox:     make(chan proto.Frame, 64),
+		status:     Status{Text: "starting…"},
+		vp:         viewport.New(80, 20),
+		input:      in,
+		mouse:      o.Mouse,
+		focused:    true,
+		notifyOff:  o.NotifyOff,
+		atts:       map[int]*attachment{},
+		attByID:    map[string]*attachment{},
+		uploads:    map[int]*upload{},
+		roomStates: map[string]*roomState{},
+		sidebarOn:  true,
 	}
 }
+
+// nowFunc is time.Now, replaceable in tests.
+var nowFunc = time.Now
 
 // connect runs in its own goroutine.
 func (m *model) connect(ctx context.Context) {
@@ -280,9 +291,10 @@ func (m *model) Init() tea.Cmd { return textarea.Blink }
 // its content up to maxInputLines.
 func (m *model) layout() {
 	lines := min(maxInputLines, max(1, m.input.LineCount()))
-	m.input.SetWidth(max(10, m.width))
+	cw := m.chatWidth()
+	m.input.SetWidth(max(10, cw))
 	m.input.SetHeight(lines)
-	m.vp.Width = m.width
+	m.vp.Width = cw
 	extra := len(m.uploadLines()) + len(m.suggestionLines())
 	atBottom := m.vp.AtBottom()
 	m.vp.Height = max(1, m.height-2-lines-extra) // header + separator + input
@@ -369,6 +381,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseMsg:
+		if m.state == stChat && m.viewer == nil && !m.showHelp &&
+			msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && m.sidebarClick(msg.X, msg.Y) {
+			return m, nil
+		}
 		if m.state == stChat || (m.state == stEnded && m.wasChat) {
 			var cmd tea.Cmd
 			m.vp, cmd = m.vp.Update(msg)
@@ -466,26 +482,27 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.quit()
 		}
 		return m, nil
-	case stPicking:
-		switch k.String() {
-		case "up", "k":
-			m.movePick(-1)
-		case "down", "j":
-			m.movePick(1)
-		case "enter":
-			if m.pick < len(m.rooms) && m.rooms[m.pick].Allowed {
-				m.pickErr = ""
-				m.send(proto.Frame{Type: proto.TypeJoin, Room: m.rooms[m.pick].Name})
-			}
-		case "?":
-			m.showHelp = true
-		case "q", "esc":
-			return m.quit()
-		}
-		return m, nil
 	}
 
 	// Chat.
+	if m.o.Mode == ModeHub {
+		switch {
+		case k.Type == tea.KeyCtrlB:
+			m.toggleSidebar()
+			return m, nil
+		case k.Alt && k.Type == tea.KeyUp:
+			m.moveRoom(-1)
+			return m, nil
+		case k.Alt && k.Type == tea.KeyDown:
+			m.moveRoom(1)
+			return m, nil
+		case k.Alt && k.Type == tea.KeyRunes && len(k.Runes) == 1 && k.Runes[0] >= '1' && k.Runes[0] <= '9':
+			if rooms := m.allowedRooms(); int(k.Runes[0]-'1') < len(rooms) {
+				m.switchRoom(rooms[k.Runes[0]-'1'])
+			}
+			return m, nil
+		}
+	}
 	if m.suggestionsVisible() {
 		switch k.Type {
 		case tea.KeyTab:
@@ -545,13 +562,6 @@ func (m *model) markSeen() {
 	}
 }
 
-func (m *model) movePick(d int) {
-	if len(m.rooms) == 0 {
-		return
-	}
-	m.pick = (m.pick + d + len(m.rooms)) % len(m.rooms)
-}
-
 func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
@@ -590,11 +600,18 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 				if len(args) != 1 {
 					m.addError("usage: /join <room>")
 				} else {
-					m.send(proto.Frame{Type: proto.TypeJoin, Room: strings.TrimPrefix(args[0], "#")})
+					m.switchRoom(strings.TrimPrefix(args[0], "#"))
 				}
 				return m, nil
 			case "/rooms":
+				m.roomsRequested = true
 				m.send(proto.Frame{Type: proto.TypeRooms})
+				return m, nil
+			case "/sidebar":
+				m.toggleSidebar()
+				return m, nil
+			case "/mute":
+				m.cmdMute(args)
 				return m, nil
 			case "/who":
 				f := proto.Frame{Type: proto.TypeWho}
@@ -629,79 +646,6 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 	m.send(proto.Frame{Type: proto.TypeMsg, Msg: &msg})
 	m.addMsg(msg)
 	return m, nil
-}
-
-func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
-	switch f.Type {
-	case proto.TypeWelcome:
-		m.rooms = f.Rooms
-		m.state = stPicking
-		m.selectFirstAllowed()
-		if m.o.Room != "" {
-			m.send(proto.Frame{Type: proto.TypeJoin, Room: m.o.Room})
-		}
-	case proto.TypeJoined:
-		m.room = f.Room
-		m.users = f.Users
-		m.entries = nil
-		m.addSystem(fmt.Sprintf("joined #%s — %s", f.Room, m.roomSummary(f.Room)))
-		for _, h := range f.History {
-			m.addHubMsg(h)
-		}
-		if len(f.History) > 0 {
-			m.addSystem("— end of history —")
-		}
-		m.state = stChat
-		m.refresh(true)
-	case proto.TypeMsg:
-		if f.Msg != nil && f.Msg.Room == m.room {
-			m.addHubMsg(*f.Msg)
-			if from := proto.Sanitize(f.Msg.From); from != m.o.User {
-				m.notify(from, m.room, notifyBody(*f.Msg))
-			}
-		}
-	case proto.TypePresence:
-		if f.Room != m.room {
-			break
-		}
-		if f.Event == proto.EventJoin {
-			m.users = appendUnique(m.users, f.User)
-			m.addSystem(proto.Sanitize(f.User) + " joined")
-		} else {
-			m.users = remove(m.users, f.User)
-			m.addSystem(proto.Sanitize(f.User) + " left")
-		}
-	case proto.TypeWho:
-		m.addSystem(fmt.Sprintf("online in #%s: %s", f.Room, strings.Join(f.Users, ", ")))
-		if f.Room == m.room {
-			m.users = f.Users
-		}
-	case proto.TypeRooms:
-		m.rooms = f.Rooms
-		if m.state == stPicking {
-			m.selectFirstAllowed()
-			break
-		}
-		for _, r := range f.Rooms {
-			m.addSystem(m.roomLine(r))
-		}
-	case proto.TypeError:
-		msg := proto.Sanitize(f.Error)
-		switch {
-		case m.state == stHandshake:
-			m.end("server refused: " + msg)
-		case f.Code == proto.CodeRemoved:
-			m.room, m.users = "", nil
-			m.state = stPicking
-			m.pickErr = msg
-			m.send(proto.Frame{Type: proto.TypeRooms})
-		case m.state == stPicking:
-			m.pickErr = msg
-		default:
-			m.addError(msg)
-		}
-	}
-	return nil
 }
 
 func (m *model) handleP2PFrame(f proto.Frame) tea.Cmd {
@@ -761,30 +705,6 @@ func notifyBody(m proto.Message) string {
 		return "📎 " + files.SanitizeName(m.File.Name)
 	}
 	return proto.Sanitize(m.Body)
-}
-
-// addHubMsg adds a hub message, registering its attachment if any.
-func (m *model) addHubMsg(msg proto.Message) {
-	var a *attachment
-	if fi := msg.File; fi != nil && files.ValidID(fi.ID) {
-		a = m.attByID[fi.ID]
-		if a == nil {
-			clean := *fi
-			clean.Name = files.SanitizeName(fi.Name)
-			a = m.addAttachment(clean, proto.Sanitize(msg.From) == m.o.User)
-		}
-	}
-	m.addEntry(msg, a)
-}
-
-func (m *model) selectFirstAllowed() {
-	for i, r := range m.rooms {
-		if r.Allowed {
-			m.pick = i
-			return
-		}
-	}
-	m.pick = 0
 }
 
 func (m *model) roomByName(name string) (proto.RoomInfo, bool) {
@@ -848,6 +768,12 @@ func (m *model) addEntry(msg proto.Message, a *attachment) {
 		a.from, a.ts = from, msg.TS
 	}
 	m.entries = append(m.entries, entry{kind: kindMsg, ts: msg.TS, from: from, body: proto.Sanitize(msg.Body), att: a})
+	m.afterNewEntry(from)
+}
+
+// afterNewEntry scrolls or counts unseen messages after a message by from
+// was added to the shown conversation.
+func (m *model) afterNewEntry(from string) {
 	if from == m.o.User {
 		m.refresh(true) // sending jumps to the latest message
 		m.unseen = 0
@@ -872,7 +798,7 @@ func (m *model) addError(s string) {
 func (m *model) refresh(force bool) {
 	atBottom := m.vp.AtBottom()
 	m.vp.SetContent(renderEntries(m.entries, renderOpts{
-		width: max(10, m.width-1), // keep a column free at the right edge
+		width: max(10, m.chatWidth()-1), // keep a column free at the right edge
 		self:  m.o.User,
 		now:   time.Now(),
 	}))
@@ -894,8 +820,6 @@ func (m *model) View() string {
 	switch m.state {
 	case stConnecting, stHandshake:
 		return m.viewConnecting()
-	case stPicking:
-		return m.viewPicker()
 	case stEnded:
 		if !m.wasChat {
 			return m.viewEnded()
@@ -905,29 +829,36 @@ func (m *model) View() string {
 	if m.state == stEnded {
 		footer = styleDim.Render("  chat ended · press q or enter to exit")
 	}
-	view := m.header() + "\n" + m.vp.View() + "\n"
+	chat := m.vp.View() + "\n"
 	for _, l := range m.uploadLines() {
-		view += l + "\n"
+		chat += l + "\n"
 	}
 	for _, l := range m.suggestionLines() {
-		view += l + "\n"
+		chat += l + "\n"
 	}
-	return view + m.separator() + "\n" + footer
+	chat += m.separator() + "\n" + footer
+	if m.sidebarVisible() {
+		chat = lipgloss.JoinHorizontal(lipgloss.Top,
+			strings.Join(m.sidebarLines(max(1, m.height-1)), "\n"),
+			lipgloss.NewStyle().Width(m.chatWidth()).Render(chat))
+	}
+	return m.header() + "\n" + chat
 }
 
 // separator is the line between the conversation and the input. It carries
 // the new-messages indicator when scrolled up.
 func (m *model) separator() string {
+	w := m.chatWidth()
 	if m.unseen == 0 || m.vp.AtBottom() {
-		return styleDim.Render(strings.Repeat("─", m.width))
+		return styleDim.Render(strings.Repeat("─", w))
 	}
 	label := fmt.Sprintf(" ↓ %d new message", m.unseen)
 	if m.unseen > 1 {
 		label += "s"
 	}
 	label += " (End) "
-	left := max(0, (m.width-ansi.StringWidth(label))/2)
-	right := max(0, m.width-left-ansi.StringWidth(label))
+	left := max(0, (w-ansi.StringWidth(label))/2)
+	right := max(0, w-left-ansi.StringWidth(label))
 	return styleDim.Render(strings.Repeat("─", left)) + styleNotice.Render(label) + styleDim.Render(strings.Repeat("─", right))
 }
 
@@ -936,7 +867,25 @@ func (m *model) header() string {
 	if m.o.Mode == ModeP2P {
 		s = fmt.Sprintf(" tschat p2p │ %s ⇄ %s │ peer key %s ", m.o.User, m.peer, m.conn.PeerKey.ShortString())
 	} else {
-		s = fmt.Sprintf(" tschat │ #%s │ %s │ %d online: %s ", m.room, m.o.User, len(m.users), strings.Join(m.users, ", "))
+		s = fmt.Sprintf(" tschat │ #%s │ %s │ ", m.room, m.o.User)
+		if m.showActive {
+			var away []string
+			for _, u := range m.users {
+				if !slices.Contains(m.here, u) {
+					away = append(away, u)
+				}
+			}
+			s += "here: " + strings.Join(m.here, ", ")
+			if len(away) > 0 {
+				s += " · online: " + strings.Join(away, ", ")
+			}
+		} else {
+			s += fmt.Sprintf("%d online: %s", len(m.users), strings.Join(m.users, ", "))
+		}
+		if n := m.unreadElsewhere(); n > 0 && !m.sidebarVisible() {
+			s += fmt.Sprintf(" │ %d unread in other rooms", n)
+		}
+		s += " "
 	}
 	return styleHeader.Render(padTrunc(s, m.width))
 }
@@ -967,50 +916,6 @@ func (m *model) viewConnecting() string {
 		b.WriteString(styleDim.Render("  Treat it like a password: the first person to connect with it gets the chat.") + "\n")
 	}
 	b.WriteString("\n" + styleDim.Render("  esc / ctrl+c to cancel"))
-	return b.String()
-}
-
-func (m *model) viewPicker() string {
-	var b strings.Builder
-	b.WriteString(styleHeader.Render(padTrunc(" tschat │ "+m.o.User+" │ select a room ", m.width)) + "\n\n")
-	if len(m.rooms) == 0 {
-		b.WriteString("  no rooms available\n")
-	}
-	nameW := 0
-	for _, r := range m.rooms {
-		nameW = max(nameW, len(r.Name)+1)
-	}
-	for i, r := range m.rooms {
-		cursor := "  "
-		name := fmt.Sprintf("%-*s", nameW, "#"+r.Name)
-		info := describeRoom(r, true)
-		if !r.Allowed {
-			info += " · no access"
-		}
-		line := name + "  " + info
-		switch {
-		case i == m.pick && r.Allowed:
-			cursor = "> "
-			line = styleSel.Render(line)
-		case i == m.pick:
-			cursor = "> "
-			line = styleDim.Render(line)
-		case !r.Allowed:
-			line = styleDim.Render(line)
-		}
-		b.WriteString(" " + cursor + line + "\n")
-		pad := strings.Repeat(" ", nameW+5)
-		if d := proto.Sanitize(r.Description); d != "" {
-			b.WriteString(pad + styleDim.Render(d) + "\n")
-		}
-		if len(r.Members) > 0 {
-			b.WriteString(pad + styleDim.Render("members: "+strings.Join(r.Members, ", ")) + "\n")
-		}
-	}
-	if m.pickErr != "" {
-		b.WriteString("\n  " + styleError.Render(m.pickErr) + "\n")
-	}
-	b.WriteString("\n" + styleDim.Render("  ↑/↓ select · enter join · ? help · q quit"))
 	return b.String()
 }
 

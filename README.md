@@ -9,7 +9,7 @@ Tailscale account, no tailnet, no root, no TUN device.
   A fully stateless mode never touches disk.
 - **Peer-to-peer mode**: an ephemeral one-to-one chat. The host admits exactly one key.
 - **TUI**: [Bubble Tea](https://github.com/charmbracelet/bubbletea) client with chat bubbles,
-  a room picker that shows each room's configuration, file attachments (`/send`, `/get`),
+  a room sidebar with unread counts, file attachments (`/send`, `/get`), images (`/view`)
   and desktop notifications.
 
 ## Install
@@ -35,7 +35,7 @@ commit (when known). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 # Stateless hub, one open room, new address each run:
 tschat serve
 
-# Join it (the room picker opens if -r is omitted):
+# Join it (opens the first room you can access, or the one given with -r):
 tschat join tc... -u alice -r general
 ```
 
@@ -127,13 +127,14 @@ Every option, with its default:
 | | `max_message_size` | `4096` | Bytes per message, default for rooms |
 | | `history_on_join` | `50` | Messages sent when joining a room |
 | | `messages_per_second`, `burst` | `5`, `10` | Per-connection rate limit |
+| | `show_active_room` | `true` | Share which room each user is viewing ("here") |
 | `server.storage "<type>"` | `path` | `tschat.db` / `tschat.sqlite` | `none`, `bolt` or `sqlite` (default `none`) |
 | `server.attachments` | `enabled` | `true` | Default for rooms |
 | | `max_size` | `25MB` | Default per-file limit |
 | | `memory_limit` | `100MB` | In-memory files (ephemeral rooms, stateless mode); oldest dropped first |
 | | `dir` | `<db dir>/files` | Files of persistent rooms |
 | `user "<name>"` | `key` | (required) | `nodekey:...` from `tschat id` |
-| `room "<name>"` | `description` | empty | Shown in the room picker |
+| `room "<name>"` | `description` | empty | Shown by `/rooms` and at the top of the room |
 | | `access` | `open` | `open` or `invite` |
 | | `members` | empty | Usernames from `user` blocks (invite rooms only) |
 | | `storage` | `ephemeral` | `ephemeral` or `persistent` (needs a storage backend) |
@@ -208,9 +209,44 @@ published.
   codes are the GitHub/Slack set from [gemoji](https://github.com/github/gemoji) (MIT),
   built into the binary; regenerate them with `go generate ./internal/emoji`. You can
   also insert emoji with your desktop's emoji picker or by pasting.
-- Commands: `/join <room>`, `/rooms`, `/who [room]`, `/send <path>`, `/get <n>`, `/view <n>`,
-  `/notify [on|off]`, `/mouse`, `/help`, `/quit`. `/help` (or `?` in the room picker) opens a panel with every command
-  and key. Start a message with `//` to send a literal `/`.
+- Commands: `/join <room>`, `/rooms`, `/who [room]`, `/sidebar`, `/mute [room]`, `/send <path>`,
+  `/get <n>`, `/view <n>`, `/notify [on|off]`, `/mouse`, `/help`, `/quit`. `/help` opens a
+  panel with every command and key. Start a message with `//` to send a literal `/`.
+
+## Rooms and the sidebar
+
+```
+ tschat │ #team │ alice │ here: alice, bob · online: carol
+ Rooms                   │ ╭──────────────────────╮
+▌1 #team                 │ │ bob                  │
+   you: all green        │ │ did the deploy go?   │
+ 2 #lobby              2 │ ╰─────────────── 10:41 ─╯
+   👤1 carol: anyone up? │
+ 3 #random          🔕12 │
+```
+
+- In hub mode you're in **every room you have access to** at once. You get their messages
+  in the background and see an unread count and the last message for each. Rooms you
+  can't access are never listed.
+- `join` opens the first room in the hub's config, or the one given with `-r`.
+- **Switching:**
+  - `alt+↑`/`alt+↓` move to the previous/next room, and `alt+1` … `alt+9` jump to a
+    numbered room.
+  - `/join <room>` works too, and with `--mouse` you can click a room.
+  - Switching is instant: the room's messages are cached and refreshed from the hub.
+- **Showing and hiding:** `/sidebar` or `ctrl+b`. The sidebar is shown by default on
+  terminals at least 80 columns wide; on narrower ones it starts hidden, but `ctrl+b` still
+  opens it. While it's hidden, the header shows how many messages are unread in other rooms.
+- **Notifications** come from every room except muted ones. `/mute [room]` toggles a
+  room (the current one by default). Muted rooms still count unread messages, shown
+  dimmed with 🔕, and are left out of the header's unread count. Mutes last for the session.
+- **Who's here:** "online" means connected and allowed in the room; "here" means currently
+  viewing it. The header shows both, `/who` lists them, and the sidebar shows 👤N for rooms
+  others are viewing.
+  - Sharing which room you're viewing can be turned off for a hub with
+    `show_active_room = false` in the `server` block. Then only "online" is shown.
+- Rooms appear in the order they're written in the config file.
+- p2p chats have no rooms and no sidebar.
 
 ## Attachments
 
@@ -288,13 +324,13 @@ tschat p2p -u alice --peer nodekey:… # or admit only a known key
 
 ### Multi-room sidebar
 
-- [ ] Hub: let one session be in several rooms at once (subscribe to every allowed room)
-      instead of one room per connection.
-- [ ] TUI: a chat list sidebar with each room's last message and unread count. Switch
-      rooms instantly, with no rejoin or history reload.
-- [ ] Layout: sidebar always visible on wide terminals; separate list and conversation
-      screens on narrow ones.
-- [ ] p2p stays a single conversation (no sidebar).
+- [x] Hub: one session is in every room it may access.
+- [x] TUI: sidebar with each room's last message and unread count; instant switching.
+- [x] Layout: shown on wide terminals, hidden (toggle with `ctrl+b`) on narrow ones.
+- [x] p2p stays a single conversation (no sidebar).
+- [ ] Unread counts that survive a reconnect (needs per-user read markers on the hub,
+      see read receipts below).
+- [ ] Remember muted rooms between sessions.
 
 ### Chat features
 
@@ -312,6 +348,9 @@ tschat p2p -u alice --peer nodekey:… # or admit only a known key
 
 - [ ] Image previews inside bubbles (kitty Unicode placeholders), with an auto-download
       size limit.
+- [ ] Bigger emoji in emoji-only messages, with kitty's text sizing protocol (OSC 66,
+      kitty 0.40+): detect support like `--images auto`, fall back to normal size, and
+      check that Bubble Tea's line redraws don't erase the 2× cells.
 - [ ] Admin tools: kick a user, one-time invite codes.
 - [ ] Self-hosted DERP relay support documented end to end.
 - [ ] Browser client (WASM; relay-only connections).

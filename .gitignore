@@ -2,3 +2,6 @@ bin/
 data/
 *.db
 *.sqlite*
+
+# Built binaries
+/tschat

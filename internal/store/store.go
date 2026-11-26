@@ -8,6 +8,8 @@ package store
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/jorgemarey/tschat/internal/config"
 	"github.com/jorgemarey/tschat/internal/proto"
@@ -32,14 +34,19 @@ type Store interface {
 	Close() error
 }
 
-// Open opens the backend described by s.
+// Open opens the backend described by s, creating the database file's
+// directory if needed.
 func Open(s config.Storage) (Store, error) {
 	switch s.Type {
 	case config.BackendNone:
 		return NewMemory(), nil
-	case config.BackendBolt:
-		return OpenBolt(s.Path)
-	case config.BackendSQLite:
+	case config.BackendBolt, config.BackendSQLite:
+		if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
+			return nil, fmt.Errorf("store: creating database directory: %w", err)
+		}
+		if s.Type == config.BackendBolt {
+			return OpenBolt(s.Path)
+		}
 		return OpenSQLite(s.Path)
 	}
 	return nil, fmt.Errorf("store: unknown backend %q", s.Type)

@@ -22,12 +22,14 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 
+	"github.com/jorgemarey/tschat"
 	"github.com/jorgemarey/tschat/internal/client"
 	"github.com/jorgemarey/tschat/internal/config"
 	"github.com/jorgemarey/tschat/internal/files"
 	"github.com/jorgemarey/tschat/internal/identity"
 	"github.com/jorgemarey/tschat/internal/images"
 	"github.com/jorgemarey/tschat/internal/notify"
+	"github.com/jorgemarey/tschat/internal/proto"
 	"github.com/jorgemarey/tschat/internal/server"
 	"github.com/jorgemarey/tschat/internal/tui"
 )
@@ -41,6 +43,7 @@ Usage:
   tschat p2p    <address> -u <user>             join a one-to-one chat
   tschat id     [--key path]                    print your public key
   tschat genkey <path>                          create a server key (stable address)
+  tschat version                                print the version
 
 Run "tschat <command> -h" for the flags of each command.
 `
@@ -63,6 +66,9 @@ func main() {
 		err = cmdID(args)
 	case "genkey":
 		err = cmdGenkey(args)
+	case "version", "-v", "--version", "-version":
+		fmt.Println(tschat.Full())
+		return
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return
@@ -191,6 +197,11 @@ func cmdServe(args []string) error {
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
+	startAttrs := []any{"version", tschat.HumanVersion(), "protocol", proto.Version}
+	if c := tschat.Commit(); c != "" {
+		startAttrs = append(startAttrs, "commit", c)
+	}
+	logg.Info("starting", startAttrs...)
 	return server.Run(ctx, server.Options{
 		Config:      cfg,
 		Log:         logg,

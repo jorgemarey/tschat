@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-11-26
+
+The first release: a terminal chat over [tailcat](https://github.com/tailscale/tailcat), with no Tailscale account, tailnet or root needed.
+
+### Added
+
+- **Hub mode (`tschat serve`).** A server with rooms that clients join over tailcat.
+  - **Config file in HCL** (`-c`), with server settings, `user` blocks and `room` blocks. `SIGHUP` reloads users and rooms; sessions that lose access are removed from the room or disconnected.
+  - **Quick mode** without a config file: one room configured from flags (`-room`, `-access`, `-storage`, `-max-messages`, `-allow`, …).
+  - **Rooms** are `ephemeral` (kept in memory) or `persistent`, with `max_messages` (`0` = unlimited; the oldest are pruned).
+  - **Storage backends:** `none` (fully stateless, nothing is written to disk), `bolt` (bbolt) or `sqlite` (pure Go). Both databases are single embedded files.
+  - **Access:** `open` rooms, or `invite` rooms whose `members` are users bound to keys. If every room is invite-only, unknown keys are refused at the tailcat layer.
+  - **Usernames are bound to keys.** Configured names are reserved for their key; other names go to the first key that uses them.
+  - **Limits:** message size (per server and per room) and a per-connection rate limit.
+  - **Stable address** with `key_file`, or `tschat genkey`. Key files use the `tailcat genkey` format.
+- **Peer-to-peer mode (`tschat p2p`).** An ephemeral one-to-one chat. The host admits exactly one key: the first to connect, or the one given with `--peer`.
+- **Terminal client** built with Bubble Tea.
+  - Chat bubbles: yours on the right, others on the left. Consecutive messages within 5 minutes are grouped into one bubble showing the last time. Day separators.
+  - Room picker that shows each room's settings, access and members.
+  - Multi-line input (`alt+enter` / `ctrl+j`), scrolling, and a "new messages" marker.
+  - `/help` panel with every command and key.
+  - Autocomplete for commands and their arguments: rooms, file numbers, `on`/`off`, and file paths for `/send`, shell style.
+  - `:shortcode:` emoji with autocomplete (the GitHub/Slack set from gemoji). Full codes are converted on send.
+  - Mouse capture off by default (normal text selection works); `--mouse` or `/mouse` enables wheel scrolling.
+  - Colors adapt to light and dark terminals.
+- **Attachments.** `/send <path>` and `/get <n>`, in hub and p2p.
+  - Each transfer uses its own tailcat connection, so chat keeps flowing. Size and SHA-256 are verified on both ends, and file names are sanitized.
+  - Downloads go to `~/Downloads/tschat/<room>/` and never overwrite existing files.
+  - Hub: files of persistent rooms on disk, others in memory up to `memory_limit`. Pruned messages' files are deleted. Size limits per server and per room.
+  - p2p: the sender offers a file and the receiver fetches it; nothing is stored.
+- **Images.** `/view <n>` shows an image full screen in terminals with the kitty graphics protocol (kitty, Ghostty, Rex, …), with previous/next and save keys.
+  - `--images auto` asks the terminal whether it supports kitty graphics. Other terminals show image attachments with a `/get` hint.
+  - PNG, JPEG, GIF and WebP, detected from the content. Images over 50 megapixels are refused before decoding, and images are re-encoded before being sent to the terminal.
+- **Desktop notifications** through OSC 9, OSC 777, OSC 99 or the bell, while the terminal doesn't have focus. They show only the sender unless `--notify-preview` is set. `--notify` picks the kind (or `off`), and `/notify` toggles them during a chat. Supports tmux passthrough.
+- **Commands:** `tschat id` prints your public key, `tschat genkey` creates a server key, and `tschat version` prints the version.
+- **Release binaries** for linux, windows and darwin (amd64 and arm64), and a container image at `ghcr.io/jorgemarey/tschat` (amd64 and arm64).
+
+[0.1.0]: https://github.com/jorgemarey/tschat/releases/tag/v0.1.0

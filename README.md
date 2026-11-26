@@ -12,11 +12,22 @@ Tailscale account, no tailnet, no root, no TUN device.
   a room picker that shows each room's configuration, file attachments (`/send`, `/get`),
   and desktop notifications.
 
-## Build
+## Install
 
-```sh
-go build -o bin/tschat ./cmd/tschat
-```
+- **Binaries** for linux, windows and macOS (amd64 and arm64) are attached to each
+  [release](https://github.com/jorgemarey/tschat/releases).
+- **Container image** (linux amd64 and arm64): `ghcr.io/jorgemarey/tschat`. See
+  [Running the hub in a container](#running-the-hub-in-a-container).
+- **From source** (Go 1.27.4 or newer):
+
+  ```sh
+  go install github.com/jorgemarey/tschat/cmd/tschat@latest
+  # or, from a checkout:
+  go build -o bin/tschat ./cmd/tschat
+  ```
+
+`tschat version` prints the version, the protocol version, the Go version and the git
+commit (when known). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
@@ -132,6 +143,31 @@ Every option, with its default:
 | | `max_attachment_size` | server value | Per-room file limit |
 
 Another commented example is in [`examples/rooms.hcl`](examples/rooms.hcl).
+
+## Running the hub in a container
+
+The image runs as a non-root user. Its working directory, `/var/lib/tschat`, is where
+the hub writes its key, database and attachments, so relative paths in a config end up
+there. Mount a volume on it to keep them.
+
+```sh
+# Stateless hub with one open room (the default command is `serve`):
+docker run --rm ghcr.io/jorgemarey/tschat
+
+# A configured hub with a stable address and persistent data:
+docker run -d --name tschat \
+  -v ./tschat.hcl:/etc/tschat/tschat.hcl:ro \
+  -v tschat-data:/var/lib/tschat \
+  ghcr.io/jorgemarey/tschat serve -c /etc/tschat/tschat.hcl
+
+docker logs tschat         # shows the address to join
+docker kill -s HUP tschat  # reload users and rooms
+```
+
+With a config like the one above, `key_file = "./data/server.key"` and
+`path = "./data/tschat.sqlite"` both land in the `tschat-data` volume. The hub only
+makes outgoing connections (to tailcat's relays and to peers), so no ports need to be
+published.
 
 ## Identities and access
 

@@ -57,6 +57,19 @@ kill -HUP <pid>    # reload users/rooms
 - Stable address: `tschat genkey data/server.key` and then `key_file = "data/server.key"`.
   If storage isn't `none`, the server creates the file itself when it's missing.
 
+## Using the TUI
+
+- Messages show as chat bubbles: yours on the right, everyone else's on the left.
+  Consecutive messages from the same person within 5 minutes are grouped, and
+  day separators mark each new day. Below 50 columns it switches to plain lines.
+- **Enter** sends. **Alt+Enter** or **Ctrl+J** adds a new line; the input grows to 5 lines.
+- Scroll with **PgUp/PgDn**. When the input is empty, **↑/↓** and **Home/End** scroll too.
+  If you've scrolled up, new messages show a "↓ N new messages" marker.
+- The mouse is not captured by default, so normal text selection works.
+  `--mouse` (or `/mouse` while chatting) turns on wheel scrolling; hold Shift to select text.
+- Commands: `/join <room>`, `/rooms`, `/who [room]`, `/mouse`, `/help`, `/quit`.
+  Start a message with `//` to send a literal `/`.
+
 ## Peer-to-peer
 
 ```sh

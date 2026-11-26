@@ -249,6 +249,7 @@ type clientFlags struct {
 	keyPath *string
 	logPath *string
 	verbose *bool
+	mouse   *bool
 }
 
 func addClientFlags(fs *flag.FlagSet) *clientFlags {
@@ -258,6 +259,7 @@ func addClientFlags(fs *flag.FlagSet) *clientFlags {
 		keyPath: fs.String("key", "", "identity key file (default ~/.config/tschat/identity.json)"),
 		logPath: fs.String("log", "", "write debug logs to this file"),
 		verbose: fs.Bool("verbose", false, "include tailcat internals in the log file"),
+		mouse:   fs.Bool("mouse", false, "capture the mouse for wheel scrolling (disables normal text selection; toggle with /mouse)"),
 	}
 }
 
@@ -318,7 +320,7 @@ func cmdJoin(args []string) error {
 	if len(pos) != 1 {
 		return errors.New("usage: tschat join <address> -u <user> [-r room]")
 	}
-	addr := tailcat.Addr(strings.TrimSpace(pos[0]))
+	addr := parseAddrArg(pos[0])
 	if _, err := tailcat.ParseAddr(addr); err != nil {
 		return fmt.Errorf("invalid address: %w", err)
 	}
@@ -329,9 +331,10 @@ func cmdJoin(args []string) error {
 	defer cleanup()
 	port := uint16(*cf.port)
 	return tui.Run(tui.Options{
-		Mode: tui.ModeHub,
-		User: *cf.user,
-		Room: strings.TrimPrefix(*room, "#"),
+		Mode:  tui.ModeHub,
+		User:  *cf.user,
+		Mouse: *cf.mouse,
+		Room:  strings.TrimPrefix(*room, "#"),
 		Connect: func(ctx context.Context, report func(tui.Status)) (*client.Conn, error) {
 			report(tui.Status{Text: "connecting to hub over tailcat…"})
 			ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -371,7 +374,7 @@ func cmdP2P(args []string) error {
 
 	var connect tui.ConnectFunc
 	if len(pos) == 1 {
-		addr := tailcat.Addr(strings.TrimSpace(pos[0]))
+		addr := parseAddrArg(pos[0])
 		if _, err := tailcat.ParseAddr(addr); err != nil {
 			return fmt.Errorf("invalid address: %w", err)
 		}
@@ -409,7 +412,14 @@ func cmdP2P(args []string) error {
 		User:           *cf.user,
 		Connect:        connect,
 		MaxMessageSize: *maxSize,
+		Mouse:          *cf.mouse,
 	})
+}
+
+// parseAddrArg normalizes a pasted address: terminals often insert line
+// breaks or spaces when copying a wrapped address.
+func parseAddrArg(s string) tailcat.Addr {
+	return tailcat.Addr(strings.Join(strings.Fields(s), ""))
 }
 
 // --- keys ---

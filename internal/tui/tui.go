@@ -6,16 +6,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"net"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jorgemarey/tschat/internal/client"
 	"github.com/jorgemarey/tschat/internal/proto"
@@ -44,7 +45,8 @@ type Options struct {
 	User           string
 	Room           string // hub: room to join directly (optional)
 	Connect        ConnectFunc
-	MaxMessageSize int // p2p: outgoing message limit
+	MaxMessageSize int  // p2p: outgoing message limit
+	Mouse          bool // capture the mouse (wheel scrolling); toggle with /mouse
 }
 
 // Run runs the TUI until the user quits.
@@ -52,7 +54,11 @@ func Run(o Options) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	m := newModel(o, cancel)
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	opts := []tea.ProgramOption{tea.WithAltScreen()}
+	if o.Mouse {
+		opts = append(opts, tea.WithMouseCellMotion())
+	}
+	p := tea.NewProgram(m, opts...)
 	m.prog = p
 	go m.connect(ctx)
 	_, err := p.Run()
@@ -124,18 +130,31 @@ type model struct {
 
 	entries []entry
 	vp      viewport.Model
-	input   textinput.Model
+	input   textarea.Model
+	mouse   bool
+	unseen  int // messages that arrived while scrolled up
 	width   int
 	height  int
 }
 
+const maxInputLines = 5
+
 func newModel(o Options, cancel context.CancelFunc) *model {
-	in := textinput.New()
-	in.Placeholder = "type a message, /help for commands"
+	in := textarea.New()
+	in.Placeholder = "Message… (enter send · alt+enter / ctrl+j newline · /help)"
 	in.Prompt = "> "
+	in.ShowLineNumbers = false
+	in.SetHeight(1)
+	in.MaxHeight = maxInputLines
+	in.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	in.FocusedStyle.Placeholder = styleDim
+	in.FocusedStyle.Prompt = styleSel
+	in.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("alt+enter", "ctrl+j"))
 	in.Focus()
 	if o.MaxMessageSize > 0 {
 		in.CharLimit = o.MaxMessageSize
+	} else {
+		in.CharLimit = 0
 	}
 	return &model{
 		o:      o,
@@ -144,6 +163,7 @@ func newModel(o Options, cancel context.CancelFunc) *model {
 		status: Status{Text: "starting…"},
 		vp:     viewport.New(80, 20),
 		input:  in,
+		mouse:  o.Mouse,
 	}
 }
 
@@ -188,20 +208,37 @@ func (m *model) send(f proto.Frame) {
 	}
 }
 
-func (m *model) Init() tea.Cmd { return textinput.Blink }
+func (m *model) Init() tea.Cmd { return textarea.Blink }
+
+// layout sizes the viewport and input to the window. The input grows with
+// its content up to maxInputLines.
+func (m *model) layout() {
+	lines := min(maxInputLines, max(1, m.input.LineCount()))
+	m.input.SetWidth(max(10, m.width))
+	m.input.SetHeight(lines)
+	m.vp.Width = m.width
+	m.vp.Height = max(1, m.height-2-lines) // header + separator + input
+}
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		m.vp.Width = msg.Width
-		m.vp.Height = max(1, msg.Height-3)
-		m.input.Width = max(10, msg.Width-4)
+		m.layout()
 		m.refresh(true)
 		return m, nil
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
+
+	case tea.MouseMsg:
+		if m.state == stChat || (m.state == stEnded && m.wasChat) {
+			var cmd tea.Cmd
+			m.vp, cmd = m.vp.Update(msg)
+			m.markSeen()
+			return m, cmd
+		}
+		return m, nil
 
 	case statusMsg:
 		m.status = Status(msg)
@@ -297,19 +334,41 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// Chat.
-	switch k.Type {
-	case tea.KeyEnter:
+	if k.Type == tea.KeyEnter && !k.Alt {
 		line := m.input.Value()
 		m.input.Reset()
+		m.layout()
 		return m.submit(line)
-	case tea.KeyPgUp, tea.KeyPgDown:
+	}
+	empty := m.input.Value() == ""
+	switch {
+	case k.Type == tea.KeyPgUp:
+		m.vp.HalfViewUp()
+	case k.Type == tea.KeyPgDown:
+		m.vp.HalfViewDown()
+	case empty && k.Type == tea.KeyUp:
+		m.vp.LineUp(1)
+	case empty && k.Type == tea.KeyDown:
+		m.vp.LineDown(1)
+	case empty && k.Type == tea.KeyHome:
+		m.vp.GotoTop()
+	case empty && k.Type == tea.KeyEnd:
+		m.vp.GotoBottom()
+	default:
 		var cmd tea.Cmd
-		m.vp, cmd = m.vp.Update(k)
+		m.input, cmd = m.input.Update(k)
+		m.layout()
 		return m, cmd
 	}
-	var cmd tea.Cmd
-	m.input, cmd = m.input.Update(k)
-	return m, cmd
+	m.markSeen()
+	return m, nil
+}
+
+// markSeen clears the new-messages indicator once the view is at the bottom.
+func (m *model) markSeen() {
+	if m.vp.AtBottom() {
+		m.unseen = 0
+	}
 }
 
 func (m *model) movePick(d int) {
@@ -333,6 +392,14 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 		case "/help", "/?":
 			m.addSystem(m.helpText())
 			return m, nil
+		case "/mouse":
+			m.mouse = !m.mouse
+			if m.mouse {
+				m.addSystem("mouse on: wheel scrolls; hold shift to select text")
+				return m, tea.EnableMouseCellMotion
+			}
+			m.addSystem("mouse off: text selection works normally; scroll with PgUp/PgDn")
+			return m, tea.DisableMouse
 		}
 		if m.o.Mode == ModeHub {
 			switch cmd {
@@ -382,9 +449,9 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 
 func (m *model) helpText() string {
 	if m.o.Mode == ModeP2P {
-		return "commands: /quit · /help · start a message with // to send a literal /"
+		return "commands: /mouse · /quit · /help · scroll: PgUp/PgDn, ↑/↓ Home/End when the input is empty · // sends a literal /"
 	}
-	return "commands: /join <room> · /rooms · /who [room] · /quit · /help · PgUp/PgDn scroll"
+	return "commands: /join <room> · /rooms · /who [room] · /mouse · /quit · /help · scroll: PgUp/PgDn, ↑/↓ Home/End when the input is empty"
 }
 
 func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
@@ -544,7 +611,16 @@ func (m *model) roomLine(r proto.RoomInfo) string {
 // --- entries & rendering ---
 
 func (m *model) addMsg(msg proto.Message) {
-	m.entries = append(m.entries, entry{kind: kindMsg, ts: msg.TS, from: proto.Sanitize(msg.From), body: proto.Sanitize(msg.Body)})
+	from := proto.Sanitize(msg.From)
+	m.entries = append(m.entries, entry{kind: kindMsg, ts: msg.TS, from: from, body: proto.Sanitize(msg.Body)})
+	if from == m.o.User {
+		m.refresh(true) // sending jumps to the latest message
+		m.unseen = 0
+		return
+	}
+	if !m.vp.AtBottom() {
+		m.unseen++
+	}
 	m.refresh(false)
 }
 
@@ -558,45 +634,13 @@ func (m *model) addError(s string) {
 	m.refresh(false)
 }
 
-var (
-	styleHeader = lipgloss.NewStyle().Bold(true).Reverse(true)
-	styleTime   = lipgloss.NewStyle().Faint(true)
-	styleSystem = lipgloss.NewStyle().Faint(true).Italic(true)
-	styleError  = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
-	styleSep    = lipgloss.NewStyle().Faint(true)
-	styleSel    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("12"))
-	styleDim    = lipgloss.NewStyle().Faint(true)
-	styleAddr   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("10"))
-	nameColors  = []string{"1", "2", "3", "4", "5", "6", "9", "10", "11", "12", "13", "14"}
-)
-
-func nameStyle(name string) lipgloss.Style {
-	h := fnv.New32a()
-	h.Write([]byte(name))
-	return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(nameColors[h.Sum32()%uint32(len(nameColors))]))
-}
-
 func (m *model) refresh(force bool) {
 	atBottom := m.vp.AtBottom()
-	w := max(10, m.width)
-	var b strings.Builder
-	for i, e := range m.entries {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		ts := styleTime.Render(e.ts.Local().Format("15:04"))
-		var line string
-		switch e.kind {
-		case kindMsg:
-			line = ts + " " + nameStyle(e.from).Render(e.from) + ": " + e.body
-		case kindSystem:
-			line = ts + " " + styleSystem.Render("* "+e.body)
-		case kindError:
-			line = ts + " " + styleError.Render("! "+e.body)
-		}
-		b.WriteString(lipgloss.NewStyle().Width(w).Render(line))
-	}
-	m.vp.SetContent(b.String())
+	m.vp.SetContent(renderEntries(m.entries, renderOpts{
+		width: max(10, m.width-1), // keep a column free at the right edge
+		self:  m.o.User,
+		now:   time.Now(),
+	}))
 	if atBottom || force {
 		m.vp.GotoBottom()
 	}
@@ -620,7 +664,23 @@ func (m *model) View() string {
 	if m.state == stEnded {
 		footer = styleDim.Render("  chat ended · press q or enter to exit")
 	}
-	return m.header() + "\n" + m.vp.View() + "\n" + styleSep.Render(strings.Repeat("─", m.width)) + "\n" + footer
+	return m.header() + "\n" + m.vp.View() + "\n" + m.separator() + "\n" + footer
+}
+
+// separator is the line between the conversation and the input. It carries
+// the new-messages indicator when scrolled up.
+func (m *model) separator() string {
+	if m.unseen == 0 || m.vp.AtBottom() {
+		return styleDim.Render(strings.Repeat("─", m.width))
+	}
+	label := fmt.Sprintf(" ↓ %d new message", m.unseen)
+	if m.unseen > 1 {
+		label += "s"
+	}
+	label += " (End) "
+	left := max(0, (m.width-ansi.StringWidth(label))/2)
+	right := max(0, m.width-left-ansi.StringWidth(label))
+	return styleDim.Render(strings.Repeat("─", left)) + styleNotice.Render(label) + styleDim.Render(strings.Repeat("─", right))
 }
 
 func (m *model) header() string {
@@ -650,7 +710,12 @@ func (m *model) viewConnecting() string {
 	b.WriteString("  " + m.status.Text + "\n")
 	if m.status.Addr != "" {
 		b.WriteString("\n  Share this address with the person you want to chat with:\n\n")
-		b.WriteString(lipgloss.NewStyle().Width(m.width).PaddingLeft(2).Render(styleAddr.Render(m.status.Addr)) + "\n\n")
+		// Hard-wrap: word wrapping would break the address at its '-'
+		// characters, which makes copying it error-prone.
+		for _, l := range strings.Split(ansi.Hardwrap(m.status.Addr, max(10, m.width-4), false), "\n") {
+			b.WriteString("  " + styleAddr.Render(l) + "\n")
+		}
+		b.WriteString("\n")
 		b.WriteString(styleDim.Render("  Treat it like a password: the first person to connect with it gets the chat.") + "\n")
 	}
 	b.WriteString("\n" + styleDim.Render("  esc / ctrl+c to cancel"))

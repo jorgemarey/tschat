@@ -24,6 +24,7 @@ type Conn struct {
 	enc    *proto.Encoder
 	dec    *proto.Decoder
 	closer func() error // extra cleanup (tailcat client/server)
+	dial   func(ctx context.Context) (net.Conn, error)
 
 	// PeerKey is the authenticated node key of the other end: the server's
 	// key when dialing, the joiner's key when hosting.
@@ -50,6 +51,23 @@ func (c *Conn) Send(f proto.Frame) error {
 
 // Recv reads the next frame.
 func (c *Conn) Recv() (proto.Frame, error) { return c.dec.Decode() }
+
+// OpenTransfer opens another connection to the same peer over the existing
+// tailcat tunnel, for a file transfer. Only the dialing side can do this
+// (a hub client or a p2p joiner).
+func (c *Conn) OpenTransfer(ctx context.Context) (*Conn, error) {
+	if c.dial == nil {
+		return nil, errors.New("this side cannot open connections")
+	}
+	nc, err := c.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return newConn(nc, c.PeerKey, nil), nil
+}
+
+// CanDial reports whether OpenTransfer is available.
+func (c *Conn) CanDial() bool { return c.dial != nil }
 
 // Close closes the connection and the underlying tailcat node, flushing
 // pending TCP data first.
@@ -85,12 +103,14 @@ func Dial(ctx context.Context, addr tailcat.Addr, port uint16, k key.NodePrivate
 		}
 		return nil, err
 	}
-	return newConn(nc, ci.ServerPublic.NodePublic, func() error {
+	c := newConn(nc, ci.ServerPublic.NodePublic, func() error {
 		dctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		tc.DrainTCP(dctx)
 		return tc.Close()
-	}), nil
+	})
+	c.dial = func(ctx context.Context) (net.Conn, error) { return tc.DialTCPPort(ctx, port) }
+	return c, nil
 }
 
 // Host is a peer-to-peer chat host: a tailcat server that admits exactly
@@ -102,6 +122,8 @@ type Host struct {
 	mu     sync.Mutex
 	peer   key.NodePublic
 	locked bool
+
+	closeOnce sync.Once
 }
 
 // NewHost starts a p2p host on port. If peer is non-zero, only that key may
@@ -133,11 +155,27 @@ func (h *Host) allow(k key.NodePublic) bool {
 // Addr returns the address to give to the peer.
 func (h *Host) Addr() tailcat.Addr { return h.ts.TailcatAddr() }
 
-// Accept waits for the peer to connect. The listener is closed afterwards,
-// so the session is strictly one-to-one.
+// Accept waits for the peer's chat connection. Only that one peer is ever
+// admitted, so the session is strictly one-to-one; later connections from
+// the same peer are file transfers (see AcceptTransfer).
 func (h *Host) Accept(ctx context.Context) (*Conn, error) {
 	stop := context.AfterFunc(ctx, func() { h.ln.Close() })
 	defer stop()
+	return h.accept(ctx, func() error {
+		dctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		h.ts.DrainTCP(dctx)
+		return h.Close()
+	})
+}
+
+// AcceptTransfer waits for the next transfer connection from the peer. It
+// returns an error once the host is closed.
+func (h *Host) AcceptTransfer(ctx context.Context) (*Conn, error) {
+	return h.accept(ctx, nil)
+}
+
+func (h *Host) accept(ctx context.Context, closer func() error) (*Conn, error) {
 	for {
 		nc, err := h.ln.Accept()
 		if err != nil {
@@ -154,18 +192,15 @@ func (h *Host) Accept(ctx context.Context) (*Conn, error) {
 			nc.Close()
 			continue
 		}
-		h.ln.Close()
-		return newConn(nc, k, func() error {
-			dctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			h.ts.DrainTCP(dctx)
-			return h.ts.Close()
-		}), nil
+		return newConn(nc, k, closer), nil
 	}
 }
 
-// Close shuts the host down (if Accept has not returned a connection).
+// Close shuts the host down.
 func (h *Host) Close() error {
-	h.ln.Close()
-	return h.ts.Close()
+	h.closeOnce.Do(func() {
+		h.ln.Close()
+		h.ts.Close()
+	})
+	return nil
 }

@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -23,7 +24,9 @@ import (
 
 	"github.com/jorgemarey/tschat/internal/client"
 	"github.com/jorgemarey/tschat/internal/config"
+	"github.com/jorgemarey/tschat/internal/files"
 	"github.com/jorgemarey/tschat/internal/identity"
+	"github.com/jorgemarey/tschat/internal/notify"
 	"github.com/jorgemarey/tschat/internal/server"
 	"github.com/jorgemarey/tschat/internal/tui"
 )
@@ -129,6 +132,11 @@ func cmdServe(args []string) error {
 	port := fs.Int("port", config.DefaultPort, "quick mode: tailcat port")
 	var allow multiFlag
 	fs.Var(&allow, "allow", "quick mode, invite access: name=nodekey:... (repeatable)")
+	var att attachmentFlags
+	fs.BoolVar(&att.disabled, "no-attachments", false, "quick mode: disable file attachments")
+	fs.StringVar(&att.maxSize, "max-attachment-size", "25MB", "quick mode: largest attachment")
+	fs.StringVar(&att.memoryLimit, "memory-limit", "100MB", "quick mode: total attachment bytes kept in memory (ephemeral rooms)")
+	fs.StringVar(&att.dir, "files-dir", "", `quick mode: attachment directory for persistent storage (default "<db dir>/files")`)
 	if _, err := parseArgs(fs, args); err != nil {
 		return err
 	}
@@ -172,7 +180,7 @@ func cmdServe(args []string) error {
 		}()
 	} else {
 		var err error
-		if cfg, err = quickConfig(*room, *access, *storage, *dbPath, *maxMsgs, *maxSize, *keyFile, *port, allow); err != nil {
+		if cfg, err = quickConfig(*room, *access, *storage, *dbPath, *maxMsgs, *maxSize, *keyFile, *port, allow, att); err != nil {
 			return err
 		}
 	}
@@ -194,9 +202,23 @@ func cmdServe(args []string) error {
 	})
 }
 
-func quickConfig(room, access, storage, dbPath string, maxMsgs, maxSize int, keyFile string, port int, allow []string) (*config.Config, error) {
+type attachmentFlags struct {
+	disabled             bool
+	maxSize, memoryLimit string
+	dir                  string
+}
+
+func quickConfig(room, access, storage, dbPath string, maxMsgs, maxSize int, keyFile string, port int, allow []string, att attachmentFlags) (*config.Config, error) {
 	if port < 1 || port > 65535 {
 		return nil, fmt.Errorf("port %d out of range", port)
+	}
+	maxAtt, err := files.ParseSize(att.maxSize)
+	if err != nil {
+		return nil, fmt.Errorf("-max-attachment-size: %w", err)
+	}
+	memLimit, err := files.ParseSize(att.memoryLimit)
+	if err != nil {
+		return nil, fmt.Errorf("-memory-limit: %w", err)
 	}
 	cfg := &config.Config{
 		Server: config.Server{
@@ -207,6 +229,12 @@ func quickConfig(room, access, storage, dbPath string, maxMsgs, maxSize int, key
 			MessagesPerSecond: config.DefaultMessagesPerSecond,
 			Burst:             config.DefaultBurst,
 			Storage:           config.Storage{Type: storage, Path: dbPath},
+			Attachments: config.Attachments{
+				Enabled:     !att.disabled,
+				MaxSize:     maxAtt,
+				MemoryLimit: memLimit,
+				Dir:         att.dir,
+			},
 		},
 		Users: map[string]key.NodePublic{},
 		Rooms: map[string]*config.Room{},
@@ -217,6 +245,8 @@ func quickConfig(room, access, storage, dbPath string, maxMsgs, maxSize int, key
 		MaxMessages:    maxMsgs,
 		MaxMessageSize: maxSize,
 		Access:         access,
+		Attachments:    !att.disabled,
+		MaxAttachment:  maxAtt,
 	}
 	if storage != config.BackendNone {
 		r.Storage = config.StoragePersistent
@@ -244,23 +274,80 @@ func quickConfig(room, access, storage, dbPath string, maxMsgs, maxSize int, key
 // --- client side ---
 
 type clientFlags struct {
-	user    *string
-	port    *int
-	keyPath *string
-	logPath *string
-	verbose *bool
-	mouse   *bool
+	user          *string
+	port          *int
+	keyPath       *string
+	logPath       *string
+	verbose       *bool
+	mouse         *bool
+	notify        *string
+	notifyPreview *bool
+	notifyWhen    *string
+	downloadDir   *string
+	maxAttachment *string
+}
+
+func envOr(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
 }
 
 func addClientFlags(fs *flag.FlagSet) *clientFlags {
 	return &clientFlags{
-		user:    fs.String("u", os.Getenv("TSCHAT_USER"), "username (default $TSCHAT_USER)"),
-		port:    fs.Int("port", config.DefaultPort, "tailcat port"),
-		keyPath: fs.String("key", "", "identity key file (default ~/.config/tschat/identity.json)"),
-		logPath: fs.String("log", "", "write debug logs to this file"),
-		verbose: fs.Bool("verbose", false, "include tailcat internals in the log file"),
-		mouse:   fs.Bool("mouse", false, "capture the mouse for wheel scrolling (disables normal text selection; toggle with /mouse)"),
+		user:          fs.String("u", os.Getenv("TSCHAT_USER"), "username (default $TSCHAT_USER)"),
+		port:          fs.Int("port", config.DefaultPort, "tailcat port"),
+		keyPath:       fs.String("key", "", "identity key file (default ~/.config/tschat/identity.json)"),
+		logPath:       fs.String("log", "", "write debug logs to this file"),
+		verbose:       fs.Bool("verbose", false, "include tailcat internals in the log file"),
+		mouse:         fs.Bool("mouse", false, "capture the mouse for wheel scrolling (disables normal text selection; toggle with /mouse)"),
+		notify:        fs.String("notify", envOr("TSCHAT_NOTIFY", notify.ModeAuto), "desktop notifications: "+strings.Join(notify.Modes, " | ")+" (default $TSCHAT_NOTIFY or auto)"),
+		notifyPreview: fs.Bool("notify-preview", false, "include the message text in notifications"),
+		notifyWhen:    fs.String("notify-when", "unfocused", "notify when the terminal is: unfocused | always"),
+		downloadDir:   fs.String("download-dir", envOr("TSCHAT_DOWNLOAD_DIR", defaultDownloadDir()), "where /get saves files (default $TSCHAT_DOWNLOAD_DIR or ~/Downloads/tschat)"),
+		maxAttachment: fs.String("max-attachment-size", "25MB", "largest file to receive (and to send in p2p)"),
 	}
+}
+
+func defaultDownloadDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "tschat-downloads"
+	}
+	return filepath.Join(home, "Downloads", "tschat")
+}
+
+// tuiOptions builds the TUI options shared by join and p2p.
+func (cf *clientFlags) tuiOptions(mode tui.Mode) (tui.Options, error) {
+	o := tui.Options{
+		Mode:          mode,
+		User:          *cf.user,
+		Mouse:         *cf.mouse,
+		DownloadDir:   *cf.downloadDir,
+		NotifyPreview: *cf.notifyPreview,
+	}
+	switch *cf.notifyWhen {
+	case "unfocused":
+	case "always":
+		o.NotifyAlways = true
+	default:
+		return o, fmt.Errorf("-notify-when %q: want unfocused or always", *cf.notifyWhen)
+	}
+	n, err := notify.New(*cf.notify, os.Stdout, nil)
+	if err != nil {
+		return o, err
+	}
+	if n.Mode() != notify.ModeOff {
+		o.Notifier = n
+	}
+	if o.MaxAttachment, err = files.ParseSize(*cf.maxAttachment); err != nil {
+		return o, fmt.Errorf("-max-attachment-size: %w", err)
+	}
+	if o.DownloadDir, err = filepath.Abs(o.DownloadDir); err != nil {
+		return o, err
+	}
+	return o, nil
 }
 
 // setup validates the common flags, loads the identity key and redirects
@@ -324,24 +411,25 @@ func cmdJoin(args []string) error {
 	if _, err := tailcat.ParseAddr(addr); err != nil {
 		return fmt.Errorf("invalid address: %w", err)
 	}
+	opts, err := cf.tuiOptions(tui.ModeHub)
+	if err != nil {
+		return err
+	}
 	k, logf, cleanup, err := cf.setup()
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 	port := uint16(*cf.port)
-	return tui.Run(tui.Options{
-		Mode:  tui.ModeHub,
-		User:  *cf.user,
-		Mouse: *cf.mouse,
-		Room:  strings.TrimPrefix(*room, "#"),
-		Connect: func(ctx context.Context, report func(tui.Status)) (*client.Conn, error) {
-			report(tui.Status{Text: "connecting to hub over tailcat…"})
-			ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-			defer cancel()
-			return client.Dial(ctx, addr, port, k, logf)
-		},
-	})
+	opts.Room = strings.TrimPrefix(*room, "#")
+	opts.Connect = func(ctx context.Context, report func(tui.Status)) (tui.Session, error) {
+		report(tui.Status{Text: "connecting to hub over tailcat…"})
+		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		c, err := client.Dial(ctx, addr, port, k, logf)
+		return tui.Session{Conn: c}, err
+	}
+	return tui.Run(opts)
 }
 
 func cmdP2P(args []string) error {
@@ -365,6 +453,10 @@ func cmdP2P(args []string) error {
 			return fmt.Errorf("-peer: %w", err)
 		}
 	}
+	opts, err := cf.tuiOptions(tui.ModeP2P)
+	if err != nil {
+		return err
+	}
 	k, logf, cleanup, err := cf.setup()
 	if err != nil {
 		return err
@@ -378,7 +470,7 @@ func cmdP2P(args []string) error {
 		if _, err := tailcat.ParseAddr(addr); err != nil {
 			return fmt.Errorf("invalid address: %w", err)
 		}
-		connect = func(ctx context.Context, report func(tui.Status)) (*client.Conn, error) {
+		connect = func(ctx context.Context, report func(tui.Status)) (tui.Session, error) {
 			report(tui.Status{Text: "connecting to peer over tailcat…"})
 			ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 			defer cancel()
@@ -386,14 +478,14 @@ func cmdP2P(args []string) error {
 			if errors.Is(err, client.ErrDialTimeout) {
 				err = errors.New("timed out: the host may have quit, or someone else already joined this chat")
 			}
-			return c, err
+			return tui.Session{Conn: c}, err
 		}
 	} else {
-		connect = func(ctx context.Context, report func(tui.Status)) (*client.Conn, error) {
+		connect = func(ctx context.Context, report func(tui.Status)) (tui.Session, error) {
 			report(tui.Status{Text: "starting tailcat node…"})
 			h, err := client.NewHost(ctx, port, peer, logf)
 			if err != nil {
-				return nil, err
+				return tui.Session{}, err
 			}
 			text := "waiting for your peer to connect…"
 			if !peer.IsZero() {
@@ -403,17 +495,14 @@ func cmdP2P(args []string) error {
 			c, err := h.Accept(ctx)
 			if err != nil {
 				h.Close()
+				return tui.Session{}, err
 			}
-			return c, err
+			return tui.Session{Conn: c, Host: h}, nil
 		}
 	}
-	return tui.Run(tui.Options{
-		Mode:           tui.ModeP2P,
-		User:           *cf.user,
-		Connect:        connect,
-		MaxMessageSize: *maxSize,
-		Mouse:          *cf.mouse,
-	})
+	opts.Connect = connect
+	opts.MaxMessageSize = *maxSize
+	return tui.Run(opts)
 }
 
 // parseAddrArg normalizes a pasted address: terminals often insert line

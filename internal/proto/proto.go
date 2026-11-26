@@ -13,6 +13,23 @@
 // Peer-to-peer session: both sides send hello{proto, user}, then exchange
 // msg{msg} frames. The receiver always overrides msg.from with the peer's
 // hello username.
+//
+// File transfers use their own connection to the same port, so a large file
+// never blocks the chat. The first frame selects the kind of connection:
+//
+//	hub upload:   client → upload{proto, user, room, file{name,size,sha256}, body}
+//	              server → ready | error;  client → <size raw bytes>
+//	              server → done{msg} | error  (and msg{msg} is broadcast)
+//	hub download: client → download{proto, user, file{id}}
+//	              server → ready{file} | error;  server → <size raw bytes>
+//
+// In p2p only the joiner can open connections (the host is the listening
+// side). A file is first offered with msg{msg.file}; then:
+//
+//	joiner fetches:  joiner dials → download{file{id}}; host → ready{file} + bytes
+//	host fetches:    host → get{file{id}} on the chat connection;
+//	                 joiner dials → upload{file}; host → ready; joiner → bytes;
+//	                 host → done
 package proto
 
 import (
@@ -37,6 +54,13 @@ const (
 	TypeRooms    = "rooms"
 	TypePresence = "presence"
 	TypeError    = "error"
+
+	// File transfer frames.
+	TypeUpload   = "upload"
+	TypeDownload = "download"
+	TypeReady    = "ready"
+	TypeDone     = "done"
+	TypeGet      = "get" // p2p: host asks the joiner to push an offered file
 )
 
 // Presence events.
@@ -58,6 +82,10 @@ const (
 	CodeBadMessage  = "bad_message"  // empty / invalid message
 	CodeRateLimited = "rate_limited" // too many messages
 	CodeRemoved     = "removed"      // access revoked by config reload
+	CodeNoFile      = "no_file"      // unknown or expired file
+	CodeNoUploads   = "no_uploads"   // attachments disabled in this room
+	CodeBadFile     = "bad_file"     // size or checksum mismatch
+	CodeBusy        = "busy"         // too many concurrent transfers
 	CodeInternal    = "internal"
 )
 
@@ -75,7 +103,16 @@ type Frame struct {
 	Rooms   []RoomInfo `json:"rooms,omitempty"`
 	Users   []string   `json:"users,omitempty"`
 	Code    string     `json:"code,omitempty"`
+	File    *FileInfo  `json:"file,omitempty"`
 	Error   string     `json:"error,omitempty"`
+}
+
+// FileInfo describes an attachment.
+type FileInfo struct {
+	ID     string `json:"id,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Size   int64  `json:"size,omitempty"`
+	SHA256 string `json:"sha256,omitempty"` // hex
 }
 
 // Message is a chat message.
@@ -85,6 +122,7 @@ type Message struct {
 	From string    `json:"from"`
 	Body string    `json:"body"`
 	TS   time.Time `json:"ts"`
+	File *FileInfo `json:"file,omitempty"`
 }
 
 // RoomInfo describes a room and its configuration as seen by a client.
@@ -96,7 +134,9 @@ type RoomInfo struct {
 	MaxMessageSize int      `json:"max_message_size"`  // bytes
 	Access         string   `json:"access"`            // "open" | "invite"
 	Members        []string `json:"members,omitempty"` // invite rooms only
-	Allowed        bool     `json:"allowed"`           // whether the requesting user may join
+	Attachments    bool     `json:"attachments"`
+	MaxAttachment  int64    `json:"max_attachment,omitempty"` // bytes
+	Allowed        bool     `json:"allowed"`                  // whether the requesting user may join
 	Online         int      `json:"online"`
 }
 

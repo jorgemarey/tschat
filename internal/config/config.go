@@ -8,11 +8,14 @@ import (
 	"slices"
 	"sort"
 
+	"path/filepath"
+
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/gohcl"
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"tailscale.com/types/key"
 
+	"github.com/jorgemarey/tschat/internal/files"
 	"github.com/jorgemarey/tschat/internal/proto"
 )
 
@@ -44,6 +47,8 @@ const (
 	DefaultBurst             = 10
 	DefaultBoltPath          = "tschat.db"
 	DefaultSQLitePath        = "tschat.sqlite"
+	DefaultMaxAttachment     = 25 * 1000 * 1000
+	DefaultMemoryLimit       = 100 * 1000 * 1000
 )
 
 // Config is the validated hub configuration.
@@ -62,6 +67,15 @@ type Server struct {
 	MessagesPerSecond float64
 	Burst             int
 	Storage           Storage
+	Attachments       Attachments
+}
+
+// Attachments holds server-wide attachment settings.
+type Attachments struct {
+	Enabled     bool   // default for rooms
+	MaxSize     int64  // default per-file limit for rooms
+	MemoryLimit int64  // total bytes kept in memory (ephemeral rooms, stateless mode)
+	Dir         string // files of persistent rooms; default "<db dir>/files"
 }
 
 // Storage selects the persistence backend.
@@ -79,6 +93,8 @@ type Room struct {
 	MaxMessageSize int
 	Access         string   // open | invite
 	Members        []string // invite only; usernames from Users
+	Attachments    bool
+	MaxAttachment  int64 // bytes
 }
 
 // UserKey returns the configured username for k, if any.
@@ -157,13 +173,21 @@ type fileConfig struct {
 }
 
 type fileServer struct {
-	KeyFile           *string      `hcl:"key_file,optional"`
-	Port              *int         `hcl:"port,optional"`
-	MaxMessageSize    *int         `hcl:"max_message_size,optional"`
-	HistoryOnJoin     *int         `hcl:"history_on_join,optional"`
-	MessagesPerSecond *float64     `hcl:"messages_per_second,optional"`
-	Burst             *int         `hcl:"burst,optional"`
-	Storage           *fileStorage `hcl:"storage,block"`
+	KeyFile           *string          `hcl:"key_file,optional"`
+	Port              *int             `hcl:"port,optional"`
+	MaxMessageSize    *int             `hcl:"max_message_size,optional"`
+	HistoryOnJoin     *int             `hcl:"history_on_join,optional"`
+	MessagesPerSecond *float64         `hcl:"messages_per_second,optional"`
+	Burst             *int             `hcl:"burst,optional"`
+	Storage           *fileStorage     `hcl:"storage,block"`
+	Attachments       *fileAttachments `hcl:"attachments,block"`
+}
+
+type fileAttachments struct {
+	Enabled     *bool   `hcl:"enabled,optional"`
+	MaxSize     *string `hcl:"max_size,optional"`
+	MemoryLimit *string `hcl:"memory_limit,optional"`
+	Dir         *string `hcl:"dir,optional"`
 }
 
 type fileStorage struct {
@@ -184,6 +208,8 @@ type fileRoom struct {
 	MaxMessageSize *int     `hcl:"max_message_size,optional"`
 	Access         *string  `hcl:"access,optional"`
 	Members        []string `hcl:"members,optional"`
+	Attachments    *bool    `hcl:"attachments,optional"`
+	MaxAttachment  *string  `hcl:"max_attachment_size,optional"`
 }
 
 // Load reads and validates the HCL config file at path.
@@ -250,6 +276,23 @@ func (fc *fileConfig) build() (*Config, error) {
 		c.Server.Storage.Type = fs.Storage.Type
 		c.Server.Storage.Path = deref(fs.Storage.Path, "")
 	}
+	att := &c.Server.Attachments
+	att.Enabled, att.MaxSize, att.MemoryLimit = true, DefaultMaxAttachment, DefaultMemoryLimit
+	if fa := fs.Attachments; fa != nil {
+		att.Enabled = deref(fa.Enabled, true)
+		att.Dir = deref(fa.Dir, "")
+		var err error
+		if fa.MaxSize != nil {
+			if att.MaxSize, err = files.ParseSize(*fa.MaxSize); err != nil {
+				return nil, fmt.Errorf("server.attachments.max_size: %w", err)
+			}
+		}
+		if fa.MemoryLimit != nil {
+			if att.MemoryLimit, err = files.ParseSize(*fa.MemoryLimit); err != nil {
+				return nil, fmt.Errorf("server.attachments.memory_limit: %w", err)
+			}
+		}
+	}
 	for _, u := range fc.Users {
 		var k key.NodePublic
 		if err := k.UnmarshalText([]byte(u.Key)); err != nil {
@@ -264,7 +307,7 @@ func (fc *fileConfig) build() (*Config, error) {
 		if _, dup := c.Rooms[r.Name]; dup {
 			return nil, fmt.Errorf("room %q defined twice", r.Name)
 		}
-		c.Rooms[r.Name] = &Room{
+		room := &Room{
 			Name:           r.Name,
 			Description:    deref(r.Description, ""),
 			Storage:        deref(r.Storage, StorageEphemeral),
@@ -272,7 +315,16 @@ func (fc *fileConfig) build() (*Config, error) {
 			MaxMessageSize: deref(r.MaxMessageSize, c.Server.MaxMessageSize),
 			Access:         deref(r.Access, AccessOpen),
 			Members:        r.Members,
+			Attachments:    deref(r.Attachments, att.Enabled),
+			MaxAttachment:  att.MaxSize,
 		}
+		if r.MaxAttachment != nil {
+			var err error
+			if room.MaxAttachment, err = files.ParseSize(*r.MaxAttachment); err != nil {
+				return nil, fmt.Errorf("room %q: max_attachment_size: %w", r.Name, err)
+			}
+		}
+		c.Rooms[r.Name] = room
 	}
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -319,6 +371,16 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	att := &s.Attachments
+	if att.MaxSize < 1 || att.MemoryLimit < 1 {
+		return errors.New("server.attachments: max_size and memory_limit must be positive")
+	}
+	if att.Dir == "" && s.Storage.Type != BackendNone {
+		att.Dir = filepath.Join(filepath.Dir(s.Storage.Path), "files")
+	}
+	if att.Dir != "" && s.Storage.Type == BackendNone {
+		return errors.New(`server.attachments.dir requires storage other than "none" (stateless mode keeps files in memory)`)
+	}
 	if len(c.Rooms) == 0 {
 		return errors.New("no rooms configured")
 	}
@@ -340,6 +402,15 @@ func (c *Config) Validate() error {
 		}
 		if r.MaxMessageSize < 1 {
 			return fmt.Errorf("room %q: max_message_size must be positive", name)
+		}
+		if r.Attachments {
+			if r.MaxAttachment < 1 {
+				return fmt.Errorf("room %q: max_attachment_size must be positive", name)
+			}
+			if r.Storage == StorageEphemeral && r.MaxAttachment > att.MemoryLimit {
+				return fmt.Errorf("room %q: max_attachment_size (%s) exceeds server.attachments.memory_limit (%s) for an ephemeral room",
+					name, files.HumanSize(r.MaxAttachment), files.HumanSize(att.MemoryLimit))
+			}
 		}
 		switch r.Access {
 		case AccessOpen:

@@ -57,6 +57,8 @@ var (
 	styleSel    = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
 	styleAddr   = lipgloss.NewStyle().Bold(true).Foreground(colAddr)
 	styleNotice = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
+	styleKey    = lipgloss.NewStyle().Bold(true)
+	styleFile   = lipgloss.NewStyle().Bold(true)
 )
 
 func nameColor(name string) lipgloss.AdaptiveColor {
@@ -163,8 +165,33 @@ func renderPlain(e entry, o renderOpts) string {
 	if e.from == o.self {
 		name = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
 	}
-	line := ts + " " + name.Render(e.from) + ": " + e.body
+	body := e.body
+	if e.att != nil {
+		body = strings.TrimSpace("📎 " + e.att.info.Name + " · " + e.att.status() + " " + body)
+	}
+	line := ts + " " + name.Render(e.from) + ": " + body
 	return ansi.Wrap(line, o.width, "")
+}
+
+// attachmentLines renders a file inside a bubble: name, then status.
+func attachmentLines(a *attachment, maxInner int) []bodyLine {
+	var out []bodyLine
+	for _, l := range strings.Split(ansi.Wrap("📎 "+a.info.Name, maxInner, ""), "\n") {
+		out = append(out, bodyLine{text: styleFile.Render(l)})
+	}
+	style := styleDim
+	switch a.state {
+	case attFailed:
+		style = styleError
+	case attSaved, attDelivered:
+		style = styleAddr
+	case attDownloading, attSending:
+		style = styleNotice
+	}
+	for _, l := range strings.Split(ansi.Wrap(a.status(), maxInner, ""), "\n") {
+		out = append(out, bodyLine{text: style.Render(l)})
+	}
+	return out
 }
 
 // renderBubble draws one rounded bubble for a group of messages from the
@@ -228,8 +255,13 @@ func renderBubble(group []entry, o renderOpts) string {
 func bubbleBody(group []entry, o renderOpts, maxInner int) []bodyLine {
 	var body []bodyLine
 	for i, m := range group {
-		for _, l := range strings.Split(ansi.Wrap(m.body, maxInner, ""), "\n") {
-			body = append(body, bodyLine{text: l})
+		if m.att != nil {
+			body = append(body, attachmentLines(m.att, maxInner)...)
+		}
+		if m.body != "" || m.att == nil {
+			for _, l := range strings.Split(ansi.Wrap(m.body, maxInner, ""), "\n") {
+				body = append(body, bodyLine{text: l})
+			}
 		}
 		if i < len(group)-1 {
 			cur := m.ts.In(o.loc).Format("15:04")

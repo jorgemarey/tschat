@@ -21,6 +21,13 @@ server {
   storage "bolt" {
     path = "./data/tschat.db"
   }
+
+  attachments {
+    enabled      = true        # default for rooms
+    max_size     = "25MB"      # default per-file limit for rooms
+    memory_limit = "100MB"     # in-memory files (ephemeral rooms / stateless mode)
+    dir          = "./data/files" # persistent rooms; default "<db dir>/files"
+  }
 }
 
 # Users bind a username to a client key (from `tschat id`). A configured
@@ -40,6 +47,7 @@ room "team" {
   storage          = "persistent"
   max_messages     = 1000      # 0 = unlimited; oldest messages are pruned
   max_message_size = 8192      # per-room override
+  max_attachment_size = "50MB" # per-room override (attachments = false disables them)
   access           = "invite"
   members          = ["alice", "bob"]
 }

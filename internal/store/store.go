@@ -18,8 +18,9 @@ import (
 type Store interface {
 	// Append stores m in room, assigning it the next ID, and prunes the
 	// room down to the newest max messages (max 0 = unlimited). It returns
-	// the stored message.
-	Append(room string, m proto.Message, max int) (proto.Message, error)
+	// the stored message and the pruned messages that carried attachments,
+	// so their files can be deleted.
+	Append(room string, m proto.Message, max int) (stored proto.Message, prunedFiles []proto.Message, err error)
 
 	// History returns up to n of the newest messages in room, oldest first.
 	History(room string, n int) ([]proto.Message, error)

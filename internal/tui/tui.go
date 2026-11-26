@@ -19,6 +19,8 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jorgemarey/tschat/internal/client"
+	"github.com/jorgemarey/tschat/internal/files"
+	"github.com/jorgemarey/tschat/internal/notify"
 	"github.com/jorgemarey/tschat/internal/proto"
 )
 
@@ -36,8 +38,14 @@ type Status struct {
 	Addr string // p2p host: the address to share
 }
 
+// Session is an established connection.
+type Session struct {
+	Conn *client.Conn
+	Host *client.Host // p2p host only: accepts the joiner's transfer connections
+}
+
 // ConnectFunc establishes the connection, reporting progress via report.
-type ConnectFunc func(ctx context.Context, report func(Status)) (*client.Conn, error)
+type ConnectFunc func(ctx context.Context, report func(Status)) (Session, error)
 
 // Options configures the TUI.
 type Options struct {
@@ -45,8 +53,14 @@ type Options struct {
 	User           string
 	Room           string // hub: room to join directly (optional)
 	Connect        ConnectFunc
-	MaxMessageSize int  // p2p: outgoing message limit
+	MaxMessageSize int   // p2p: outgoing message limit
+	MaxAttachment  int64 // largest file to send (p2p) or receive; 0 = no limit
+	DownloadDir    string
 	Mouse          bool // capture the mouse (wheel scrolling); toggle with /mouse
+
+	Notifier      *notify.Notifier // nil disables notifications
+	NotifyPreview bool             // include message text in notifications
+	NotifyAlways  bool             // notify even while the terminal has focus
 }
 
 // Run runs the TUI until the user quits.
@@ -54,7 +68,8 @@ func Run(o Options) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	m := newModel(o, cancel)
-	opts := []tea.ProgramOption{tea.WithAltScreen()}
+	m.ctx = ctx
+	opts := []tea.ProgramOption{tea.WithAltScreen(), tea.WithReportFocus()}
 	if o.Mouse {
 		opts = append(opts, tea.WithMouseCellMotion())
 	}
@@ -65,6 +80,9 @@ func Run(o Options) error {
 	cancel()
 	if m.conn != nil {
 		m.conn.Close()
+	}
+	if m.host != nil {
+		m.host.Close()
 	}
 	if err != nil {
 		return err
@@ -95,12 +113,13 @@ type entry struct {
 	ts   time.Time
 	from string
 	body string
+	att  *attachment // file message
 }
 
 // Bubble Tea messages.
 type (
 	statusMsg    Status
-	connectedMsg struct{ conn *client.Conn }
+	connectedMsg struct{ sess Session }
 	connErrMsg   struct{ err error }
 	frameMsg     struct{ f proto.Frame }
 	recvErrMsg   struct{ err error }
@@ -109,10 +128,24 @@ type (
 type model struct {
 	o       Options
 	prog    *tea.Program
+	ctx     context.Context
 	cancel  context.CancelFunc
 	conn    *client.Conn
+	host    *client.Host
 	outbox  chan proto.Frame
 	exitErr error
+
+	focused  bool
+	showHelp bool
+
+	// attachments
+	atts       map[int]*attachment
+	attByID    map[string]*attachment
+	nextAtt    int
+	uploads    map[int]*upload
+	nextUpload int
+	offers     client.Offers // p2p: files we offered
+	wanted     client.Wanted // p2p host: files we asked the joiner to push
 
 	state   state
 	status  Status
@@ -157,26 +190,31 @@ func newModel(o Options, cancel context.CancelFunc) *model {
 		in.CharLimit = 0
 	}
 	return &model{
-		o:      o,
-		cancel: cancel,
-		outbox: make(chan proto.Frame, 64),
-		status: Status{Text: "starting…"},
-		vp:     viewport.New(80, 20),
-		input:  in,
-		mouse:  o.Mouse,
+		o:       o,
+		ctx:     context.Background(),
+		cancel:  cancel,
+		outbox:  make(chan proto.Frame, 64),
+		status:  Status{Text: "starting…"},
+		vp:      viewport.New(80, 20),
+		input:   in,
+		mouse:   o.Mouse,
+		focused: true,
+		atts:    map[int]*attachment{},
+		attByID: map[string]*attachment{},
+		uploads: map[int]*upload{},
 	}
 }
 
 // connect runs in its own goroutine.
 func (m *model) connect(ctx context.Context) {
-	conn, err := m.o.Connect(ctx, func(s Status) { m.prog.Send(statusMsg(s)) })
+	sess, err := m.o.Connect(ctx, func(s Status) { m.prog.Send(statusMsg(s)) })
 	if err != nil {
 		if ctx.Err() == nil {
 			m.prog.Send(connErrMsg{err})
 		}
 		return
 	}
-	m.prog.Send(connectedMsg{conn})
+	m.prog.Send(connectedMsg{sess})
 }
 
 func (m *model) recvCmd() tea.Cmd {
@@ -217,7 +255,23 @@ func (m *model) layout() {
 	m.input.SetWidth(max(10, m.width))
 	m.input.SetHeight(lines)
 	m.vp.Width = m.width
-	m.vp.Height = max(1, m.height-2-lines) // header + separator + input
+	m.vp.Height = max(1, m.height-2-lines-len(m.uploadLines())) // header + separator + input
+}
+
+// notify shows a desktop notification unless the user is looking at the chat.
+func (m *model) notify(from, room, body string) {
+	n := m.o.Notifier
+	if n == nil || (m.focused && !m.o.NotifyAlways) {
+		return
+	}
+	title := "tschat · " + from
+	if room != "" {
+		title += " in #" + room
+	}
+	if !m.o.NotifyPreview {
+		body = "new message"
+	}
+	n.Notify(title, body)
 }
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -230,6 +284,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
+
+	case tea.FocusMsg:
+		m.focused = true
+		return m, nil
+	case tea.BlurMsg:
+		m.focused = false
+		return m, nil
+
+	case uploadMsg, offerReadyMsg, progressMsg, transferDoneMsg, hostTransferMsg:
+		m.handleTransfer(msg)
+		return m, nil
 
 	case tea.MouseMsg:
 		if m.state == stChat || (m.state == stEnded && m.wasChat) {
@@ -245,8 +310,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case connectedMsg:
-		m.conn = msg.conn
-		go m.writeLoop(msg.conn)
+		m.conn, m.host = msg.sess.Conn, msg.sess.Host
+		if m.host != nil {
+			go m.serveHost(m.host)
+		}
+		go m.writeLoop(m.conn)
 		m.state = stHandshake
 		m.status = Status{Text: "handshaking…"}
 		m.send(proto.Frame{Type: proto.TypeHello, Proto: proto.Version, User: m.o.User})
@@ -304,6 +372,13 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if k.Type == tea.KeyCtrlC {
 		return m.quit()
 	}
+	if m.showHelp {
+		switch k.String() {
+		case "esc", "q", "enter", "?":
+			m.showHelp = false
+		}
+		return m, nil
+	}
 	switch m.state {
 	case stEnded:
 		switch k.String() {
@@ -327,6 +402,8 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.pickErr = ""
 				m.send(proto.Frame{Type: proto.TypeJoin, Room: m.rooms[m.pick].Name})
 			}
+		case "?":
+			m.showHelp = true
 		case "q", "esc":
 			return m.quit()
 		}
@@ -389,9 +466,13 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 		switch cmd {
 		case "/quit", "/q", "/exit":
 			return m.quit()
-		case "/help", "/?":
-			m.addSystem(m.helpText())
+		case "/help", "/?", "/h":
+			m.showHelp = true
 			return m, nil
+		case "/send", "/file":
+			return m, m.cmdSend(strings.TrimSpace(strings.TrimPrefix(trimmed, cmd)))
+		case "/get", "/download":
+			return m, m.cmdGet(strings.Join(args, " "))
 		case "/mouse":
 			m.mouse = !m.mouse
 			if m.mouse {
@@ -447,13 +528,6 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *model) helpText() string {
-	if m.o.Mode == ModeP2P {
-		return "commands: /mouse · /quit · /help · scroll: PgUp/PgDn, ↑/↓ Home/End when the input is empty · // sends a literal /"
-	}
-	return "commands: /join <room> · /rooms · /who [room] · /mouse · /quit · /help · scroll: PgUp/PgDn, ↑/↓ Home/End when the input is empty"
-}
-
 func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
 	switch f.Type {
 	case proto.TypeWelcome:
@@ -469,7 +543,7 @@ func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
 		m.entries = nil
 		m.addSystem(fmt.Sprintf("joined #%s — %s", f.Room, m.roomSummary(f.Room)))
 		for _, h := range f.History {
-			m.addMsg(h)
+			m.addHubMsg(h)
 		}
 		if len(f.History) > 0 {
 			m.addSystem("— end of history —")
@@ -478,7 +552,10 @@ func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
 		m.refresh(true)
 	case proto.TypeMsg:
 		if f.Msg != nil && f.Msg.Room == m.room {
-			m.addMsg(*f.Msg)
+			m.addHubMsg(*f.Msg)
+			if from := proto.Sanitize(f.Msg.From); from != m.o.User {
+				m.notify(from, m.room, notifyBody(*f.Msg))
+			}
 		}
 	case proto.TypePresence:
 		if f.Room != m.room {
@@ -539,17 +616,62 @@ func (m *model) handleP2PFrame(f proto.Frame) tea.Cmd {
 		m.state = stChat
 		m.addSystem(fmt.Sprintf("connected to %s · peer key %s", m.peer, m.conn.PeerKey.ShortString()))
 		m.addSystem("this chat is ephemeral: nothing is stored, it ends when either side quits")
+		if m.host != nil {
+			m.notify(m.peer, "", "joined your chat")
+		}
 	case proto.TypeMsg:
 		if m.peer == "" || f.Msg == nil {
 			return nil
 		}
 		body := proto.Sanitize(f.Msg.Body)
-		if body == "" || (m.o.MaxMessageSize > 0 && len(body) > m.o.MaxMessageSize) {
+		if m.o.MaxMessageSize > 0 && len(body) > m.o.MaxMessageSize {
 			return nil
 		}
-		m.addMsg(proto.Message{From: m.peer, Body: body, TS: f.Msg.TS})
+		msg := proto.Message{From: m.peer, Body: body, TS: f.Msg.TS}
+		var a *attachment
+		if fi := f.Msg.File; fi != nil {
+			if !validOffer(fi) || m.attByID[fi.ID] != nil {
+				return nil
+			}
+			clean := *fi
+			clean.Name = files.SanitizeName(fi.Name)
+			msg.File = &clean
+			a = m.addAttachment(clean, false)
+		} else if body == "" {
+			return nil
+		}
+		m.addEntry(msg, a)
+		m.notify(m.peer, "", notifyBody(msg))
+	case proto.TypeGet:
+		m.p2pGet(f.File)
 	}
 	return nil
+}
+
+// validOffer checks an attachment announced by a p2p peer.
+func validOffer(fi *proto.FileInfo) bool {
+	return files.ValidID(fi.ID) && fi.Size > 0 && len(fi.SHA256) == 64
+}
+
+func notifyBody(m proto.Message) string {
+	if m.File != nil {
+		return "📎 " + files.SanitizeName(m.File.Name)
+	}
+	return proto.Sanitize(m.Body)
+}
+
+// addHubMsg adds a hub message, registering its attachment if any.
+func (m *model) addHubMsg(msg proto.Message) {
+	var a *attachment
+	if fi := msg.File; fi != nil && files.ValidID(fi.ID) {
+		a = m.attByID[fi.ID]
+		if a == nil {
+			clean := *fi
+			clean.Name = files.SanitizeName(fi.Name)
+			a = m.addAttachment(clean, proto.Sanitize(msg.From) == m.o.User)
+		}
+	}
+	m.addEntry(msg, a)
 }
 
 func (m *model) selectFirstAllowed() {
@@ -591,6 +713,11 @@ func describeRoom(r proto.RoomInfo, online bool) string {
 		parts = append(parts, "ephemeral")
 	}
 	parts = append(parts, fmt.Sprintf("max %dB", r.MaxMessageSize))
+	if r.Attachments {
+		parts = append(parts, "files ≤ "+files.HumanSize(r.MaxAttachment))
+	} else {
+		parts = append(parts, "no files")
+	}
 	if online {
 		parts = append(parts, fmt.Sprintf("%d online", r.Online))
 	}
@@ -610,9 +737,11 @@ func (m *model) roomLine(r proto.RoomInfo) string {
 
 // --- entries & rendering ---
 
-func (m *model) addMsg(msg proto.Message) {
+func (m *model) addMsg(msg proto.Message) { m.addEntry(msg, nil) }
+
+func (m *model) addEntry(msg proto.Message, a *attachment) {
 	from := proto.Sanitize(msg.From)
-	m.entries = append(m.entries, entry{kind: kindMsg, ts: msg.TS, from: from, body: proto.Sanitize(msg.Body)})
+	m.entries = append(m.entries, entry{kind: kindMsg, ts: msg.TS, from: from, body: proto.Sanitize(msg.Body), att: a})
 	if from == m.o.User {
 		m.refresh(true) // sending jumps to the latest message
 		m.unseen = 0
@@ -650,6 +779,9 @@ func (m *model) View() string {
 	if m.width == 0 {
 		return ""
 	}
+	if m.showHelp {
+		return m.viewHelp()
+	}
 	switch m.state {
 	case stConnecting, stHandshake:
 		return m.viewConnecting()
@@ -664,7 +796,11 @@ func (m *model) View() string {
 	if m.state == stEnded {
 		footer = styleDim.Render("  chat ended · press q or enter to exit")
 	}
-	return m.header() + "\n" + m.vp.View() + "\n" + m.separator() + "\n" + footer
+	view := m.header() + "\n" + m.vp.View() + "\n"
+	for _, l := range m.uploadLines() {
+		view += l + "\n"
+	}
+	return view + m.separator() + "\n" + footer
 }
 
 // separator is the line between the conversation and the input. It carries
@@ -762,7 +898,7 @@ func (m *model) viewPicker() string {
 	if m.pickErr != "" {
 		b.WriteString("\n  " + styleError.Render(m.pickErr) + "\n")
 	}
-	b.WriteString("\n" + styleDim.Render("  ↑/↓ select · enter join · q quit"))
+	b.WriteString("\n" + styleDim.Render("  ↑/↓ select · enter join · ? help · q quit"))
 	return b.String()
 }
 

@@ -23,9 +23,9 @@ func NewMemory() *Memory {
 	return &Memory{rooms: map[string]*memRoom{}, names: map[string]string{}}
 }
 
-func (s *Memory) Append(room string, m proto.Message, max int) (proto.Message, error) {
+func (s *Memory) Append(room string, m proto.Message, max int) (proto.Message, []proto.Message, error) {
 	if room == "" {
-		return m, errEmptyRoom
+		return m, nil, errEmptyRoom
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -38,11 +38,17 @@ func (s *Memory) Append(room string, m proto.Message, max int) (proto.Message, e
 	m.ID = r.seq
 	m.Room = room
 	r.msgs = append(r.msgs, m)
+	var pruned []proto.Message
 	if max > 0 && len(r.msgs) > max {
+		for _, old := range r.msgs[:len(r.msgs)-max] {
+			if old.File != nil {
+				pruned = append(pruned, old)
+			}
+		}
 		// Copy to release the backing array's old elements.
 		r.msgs = append([]proto.Message(nil), r.msgs[len(r.msgs)-max:]...)
 	}
-	return m, nil
+	return m, pruned, nil
 }
 
 func (s *Memory) History(room string, n int) ([]proto.Message, error) {

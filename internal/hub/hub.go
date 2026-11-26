@@ -18,6 +18,7 @@ import (
 	"tailscale.com/types/key"
 
 	"github.com/jorgemarey/tschat/internal/config"
+	"github.com/jorgemarey/tschat/internal/files"
 	"github.com/jorgemarey/tschat/internal/proto"
 	"github.com/jorgemarey/tschat/internal/store"
 )
@@ -34,15 +35,19 @@ type Hub struct {
 	backend store.Store // persistent rooms + username bindings
 	mem     store.Store // ephemeral rooms
 
+	diskFiles files.Store   // attachments of persistent rooms; nil when stateless
+	memFiles  *files.Memory // attachments of ephemeral rooms
+
 	// OnRevoke, if set, is called (without locks held) with the key of a
 	// client that is no longer allowed to connect after a config reload,
 	// so the transport can drop it.
 	OnRevoke func(key.NodePublic)
 
-	mu       sync.RWMutex
-	cfg      *config.Config
-	rooms    map[string]*room
-	sessions map[*session]struct{}
+	mu        sync.RWMutex
+	cfg       *config.Config
+	rooms     map[string]*room
+	sessions  map[*session]struct{}
+	transfers map[key.NodePublic]int
 }
 
 type room struct {
@@ -54,23 +59,33 @@ type room struct {
 
 // New returns a hub for cfg using backend for persistent data. If the
 // backend is a memory store (stateless mode) it is also used for ephemeral
-// rooms.
-func New(cfg *config.Config, backend store.Store, log *slog.Logger) *Hub {
+// rooms. Attachments of persistent rooms are kept in
+// cfg.Server.Attachments.Dir; all others in memory.
+func New(cfg *config.Config, backend store.Store, log *slog.Logger) (*Hub, error) {
 	h := &Hub{
-		log:      log,
-		backend:  backend,
-		mem:      backend,
-		cfg:      cfg,
-		rooms:    map[string]*room{},
-		sessions: map[*session]struct{}{},
+		log:       log,
+		backend:   backend,
+		mem:       backend,
+		memFiles:  files.NewMemory(cfg.Server.Attachments.MemoryLimit),
+		cfg:       cfg,
+		rooms:     map[string]*room{},
+		sessions:  map[*session]struct{}{},
+		transfers: map[key.NodePublic]int{},
 	}
 	if _, ok := backend.(*store.Memory); !ok {
 		h.mem = store.NewMemory()
 	}
+	if dir := cfg.Server.Attachments.Dir; dir != "" {
+		d, err := files.NewDisk(dir)
+		if err != nil {
+			return nil, fmt.Errorf("attachments dir: %w", err)
+		}
+		h.diskFiles = d
+	}
 	for name, rc := range cfg.Rooms {
 		h.rooms[name] = &room{name: name, cfg: rc, members: map[*session]struct{}{}}
 	}
-	return h
+	return h, nil
 }
 
 // AllowKey reports whether a client with key k may connect at all. It is
@@ -169,7 +184,7 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn, k key.NodePublic) {
 	enc := proto.NewEncoder(conn)
 	dec := proto.NewDecoder(conn, cfg.MaxFrame())
 
-	// Handshake.
+	// The first frame selects a chat session or a file transfer.
 	conn.SetReadDeadline(time.Now().Add(helloTimeout))
 	hello, err := dec.Decode()
 	if err != nil {
@@ -181,12 +196,20 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn, k key.NodePublic) {
 		enc.Encode(proto.ErrorFrame(code, msg))
 		log.Info("rejected", "user", hello.User, "code", code, "reason", msg)
 	}
-	if hello.Type != proto.TypeHello {
-		reject(proto.CodeProto, "expected hello")
-		return
-	}
 	if hello.Proto != proto.Version {
 		reject(proto.CodeProto, fmt.Sprintf("unsupported protocol version %d (server speaks %d)", hello.Proto, proto.Version))
+		return
+	}
+	switch hello.Type {
+	case proto.TypeHello:
+	case proto.TypeUpload:
+		h.serveUpload(conn, enc, dec, hello, k, log)
+		return
+	case proto.TypeDownload:
+		h.serveDownload(conn, enc, hello, k, log)
+		return
+	default:
+		reject(proto.CodeProto, "expected hello, upload or download")
 		return
 	}
 	if code, msg := h.checkIdentity(hello.User, k, keyStr); code != "" {
@@ -368,21 +391,38 @@ func (h *Hub) post(s *session, body string) {
 		s.send(proto.ErrorFrame(proto.CodeRateLimited, "slow down"))
 		return
 	}
+	if _, err := h.postMessage(r, proto.Message{From: s.user, Body: body}); err != nil {
+		s.log.Error("storing message", "room", r.name, "err", err)
+		s.send(proto.ErrorFrame(proto.CodeInternal, "could not store message"))
+	}
+}
+
+// postMessage stores m in r and broadcasts it to the room. Attachments of
+// messages pruned by the room's max_messages are deleted.
+func (h *Hub) postMessage(r *room, m proto.Message) (proto.Message, error) {
+	h.mu.RLock()
+	rc := r.cfg
+	h.mu.RUnlock()
+	m.TS = time.Now().UTC()
 
 	r.sendMu.Lock()
 	defer r.sendMu.Unlock()
-	m, err := h.storeFor(rc).Append(r.name, proto.Message{From: s.user, Body: body, TS: time.Now().UTC()}, rc.MaxMessages)
+	m, pruned, err := h.storeFor(rc).Append(r.name, m, rc.MaxMessages)
 	if err != nil {
-		s.log.Error("storing message", "room", r.name, "err", err)
-		s.send(proto.ErrorFrame(proto.CodeInternal, "could not store message"))
-		return
+		return m, err
+	}
+	for _, p := range pruned {
+		if err := h.filesFor(rc).Delete(p.File.ID); err != nil {
+			h.log.Warn("deleting pruned attachment", "id", p.File.ID, "err", err)
+		}
 	}
 	f := proto.Frame{Type: proto.TypeMsg, Msg: &m}
 	h.mu.RLock()
-	for m := range r.members {
-		m.send(f)
+	for s := range r.members {
+		s.send(f)
 	}
 	h.mu.RUnlock()
+	return m, nil
 }
 
 func (h *Hub) who(s *session, name string) {
@@ -433,6 +473,10 @@ func (h *Hub) roomInfos(k key.NodePublic) []proto.RoomInfo {
 			Access:         rc.Access,
 			Allowed:        h.cfg.Allowed(rc, k),
 			Online:         len(roomUsers(r)),
+			Attachments:    rc.Attachments,
+		}
+		if rc.Attachments {
+			ri.MaxAttachment = rc.MaxAttachment
 		}
 		if rc.Access == config.AccessInvite && ri.Allowed {
 			ri.Members = rc.Members
@@ -447,9 +491,9 @@ func (h *Hub) roomInfos(k key.NodePublic) []proto.RoomInfo {
 func (h *Hub) Reload(cfg *config.Config) error {
 	var revoked []key.NodePublic
 	h.mu.Lock()
-	if cfg.Server.Storage != h.cfg.Server.Storage {
+	if cfg.Server.Storage != h.cfg.Server.Storage || cfg.Server.Attachments.Dir != h.cfg.Server.Attachments.Dir {
 		h.mu.Unlock()
-		return errors.New("storage backend cannot change on reload; restart the server")
+		return errors.New("storage backend and attachments dir cannot change on reload; restart the server")
 	}
 	h.cfg = cfg
 	for name, r := range h.rooms {

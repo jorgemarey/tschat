@@ -53,7 +53,10 @@ func Run(ctx context.Context, o Options) error {
 	}
 	defer st.Close()
 
-	h := hub.New(cfg, st, log)
+	h, err := hub.New(cfg, st, log)
+	if err != nil {
+		return err
+	}
 	ts := &tailcat.Server{
 		AllowClient: h.AllowKey,
 		Logf:        logf,

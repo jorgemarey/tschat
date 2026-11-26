@@ -60,7 +60,10 @@ func newHub(t *testing.T, src string, st store.Store) *Hub {
 	if st == nil {
 		st = store.NewMemory()
 	}
-	h := New(cfg, st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, err := New(cfg, st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(h.Close)
 	return h
 }

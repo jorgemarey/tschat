@@ -8,8 +8,9 @@ Tailscale account, no tailnet, no root, no TUN device.
   (bolt or SQLite, with an optional message cap) and open or invite-only (key based).
   A fully stateless mode never touches disk.
 - **Peer-to-peer mode**: an ephemeral one-to-one chat. The host admits exactly one key.
-- **TUI**: [Bubble Tea](https://github.com/charmbracelet/bubbletea) client with a room
-  picker that shows each room's configuration.
+- **TUI**: [Bubble Tea](https://github.com/charmbracelet/bubbletea) client with chat bubbles,
+  a room picker that shows each room's configuration, file attachments (`/send`, `/get`),
+  and desktop notifications.
 
 ## Build
 
@@ -29,7 +30,8 @@ tschat join tc... -u alice -r general
 
 Quick-mode flags for `serve` (without `-c`): `-room`, `-access open|invite`,
 `-storage none|bolt|sqlite`, `-db`, `-max-messages`, `-max-message-size`, `-key-file`,
-`-port`, `-allow name=nodekey:...` (repeatable).
+`-port`, `-allow name=nodekey:...` (repeatable), `-no-attachments`, `-max-attachment-size`,
+`-memory-limit`, `-files-dir`.
 
 ## Configured hub
 
@@ -67,8 +69,44 @@ kill -HUP <pid>    # reload users/rooms
   If you've scrolled up, new messages show a "↓ N new messages" marker.
 - The mouse is not captured by default, so normal text selection works.
   `--mouse` (or `/mouse` while chatting) turns on wheel scrolling; hold Shift to select text.
-- Commands: `/join <room>`, `/rooms`, `/who [room]`, `/mouse`, `/help`, `/quit`.
-  Start a message with `//` to send a literal `/`.
+- Commands: `/join <room>`, `/rooms`, `/who [room]`, `/send <path>`, `/get <n>`, `/mouse`,
+  `/help`, `/quit`. `/help` (or `?` in the room picker) opens a panel with every command
+  and key. Start a message with `//` to send a literal `/`.
+
+## Attachments
+
+- `/send <path>` sends a file. Quoted paths, `\ ` escapes, `file://` URLs and `~` all work,
+  so you can drag a file into the terminal after `/send `.
+- Files show as `📎 name · size · /get N`. `/get N` saves to `~/Downloads/tschat/<room>/`
+  (override with `--download-dir` or `$TSCHAT_DOWNLOAD_DIR`). Existing files are never
+  overwritten; `name (1).ext` is used instead. Nothing is ever opened or run.
+- Every transfer uses its own tailcat connection, so chat keeps flowing while it runs.
+  Size and SHA-256 are checked on both ends. File names are sanitized.
+- **Hub:**
+  - Files of persistent rooms go to `files_dir` on disk, next to the database by default.
+  - Ephemeral rooms and stateless mode keep files in memory up to `memory_limit`
+    (default 100 MB); the oldest files are dropped first.
+  - When `max_messages` prunes a message, its file is deleted too.
+  - Per-file limit: 25 MB by default, configurable per room. Attachments can be turned
+    off per room.
+- **p2p:** the sender offers the file and the other side fetches it with `/get`.
+  Nothing is stored anywhere. `--max-attachment-size` (default 25 MB) limits what you
+  send and receive.
+- Over tailcat's public relays (when no direct path is found), large files are slow.
+
+## Notifications
+
+- When the terminal doesn't have focus, every new message in the current room (hub) or
+  from your peer (p2p) shows a desktop notification.
+- `--notify auto|osc9|osc777|osc99|bell|off` (or `$TSCHAT_NOTIFY`).
+  - `auto` uses OSC 99 in kitty, OSC 777 in VTE/foot, and OSC 9 everywhere else.
+  - OSC 9 works in iTerm2, WezTerm, Ghostty, Windows Terminal and Rex.
+- By default the notification shows only who wrote ("tschat · bob in #team").
+  `--notify-preview` adds the message text.
+- `--notify-when always` also notifies while the terminal has focus. Use it if your
+  terminal doesn't report focus changes.
+- Inside tmux the sequences are wrapped for passthrough. That needs
+  `set -g allow-passthrough on` in tmux.
 
 ## Peer-to-peer
 

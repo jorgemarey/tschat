@@ -46,11 +46,13 @@ func idKey(id uint64) []byte {
 	return b[:]
 }
 
-func (s *Bolt) Append(room string, m proto.Message, max int) (proto.Message, error) {
+func (s *Bolt) Append(room string, m proto.Message, max int) (proto.Message, []proto.Message, error) {
 	if room == "" {
-		return m, errEmptyRoom
+		return m, nil, errEmptyRoom
 	}
+	var pruned []proto.Message
 	err := s.db.Update(func(tx *bolt.Tx) error {
+		pruned = pruned[:0] // the transaction function may be retried
 		b, err := tx.Bucket(bucketRooms).CreateBucketIfNotExists([]byte(room))
 		if err != nil {
 			return err
@@ -72,7 +74,11 @@ func (s *Bolt) Append(room string, m proto.Message, max int) (proto.Message, err
 			// IDs are contiguous, so everything below id-max+1 is pruned.
 			cutoff := idKey(id - uint64(max) + 1)
 			c := b.Cursor()
-			for k, _ := c.First(); k != nil && string(k) < string(cutoff); k, _ = c.First() {
+			for k, v := c.First(); k != nil && string(k) < string(cutoff); k, v = c.First() {
+				var old proto.Message
+				if json.Unmarshal(v, &old) == nil && old.File != nil {
+					pruned = append(pruned, old)
+				}
 				if err := c.Delete(); err != nil {
 					return err
 				}
@@ -80,7 +86,7 @@ func (s *Bolt) Append(room string, m proto.Message, max int) (proto.Message, err
 		}
 		return nil
 	})
-	return m, err
+	return m, pruned, err
 }
 
 func (s *Bolt) History(room string, n int) ([]proto.Message, error) {

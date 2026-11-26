@@ -61,6 +61,11 @@ func NewDecoder(r io.Reader, max int) *Decoder {
 	return &Decoder{r: bufio.NewReaderSize(r, 4096), max: max}
 }
 
+// Reader returns the decoder's underlying buffered reader, for reading raw
+// bytes that follow a frame (file transfers). Bytes already buffered after
+// the last frame are not lost.
+func (d *Decoder) Reader() io.Reader { return d.r }
+
 // Decode reads the next frame. Blank lines are skipped.
 func (d *Decoder) Decode() (Frame, error) {
 	for {

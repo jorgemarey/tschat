@@ -26,10 +26,13 @@ func (m *model) helpSections() []struct {
 		}
 		cmds = append(cmds, helpItem{k, c.desc})
 	}
-	cmds = append(cmds, helpItem{"//text", "send a message that starts with /"})
+	cmds = append(cmds,
+		helpItem{"//text", "send a message that starts with /"},
+		helpItem{":code:", "emoji: type : and two letters for suggestions, e.g. :tada:"},
+	)
 	keys := []helpItem{
 		{"enter", "send"},
-		{"tab", "complete a command, room, file number or path"},
+		{"tab", "complete a command, room, file number, path or :emoji:"},
 		{"↑ ↓", "choose a suggestion (while suggestions are shown)"},
 		{"alt+enter, ctrl+j", "new line"},
 		{"pgup / pgdn", "scroll"},

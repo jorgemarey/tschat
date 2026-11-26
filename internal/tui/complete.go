@@ -4,12 +4,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/jorgemarey/tschat/internal/emoji"
 	"github.com/jorgemarey/tschat/internal/files"
 )
 
@@ -105,7 +108,14 @@ func (m *model) suggestionsVisible() bool {
 
 // suggestionsFor returns the completions for input.
 func (m *model) suggestionsFor(input string) []suggestion {
-	if !strings.HasPrefix(input, "/") || strings.HasPrefix(input, "//") || strings.Contains(input, "\n") {
+	if !strings.HasPrefix(input, "/") || strings.HasPrefix(input, "//") {
+		// Plain message: complete a :shortcode being typed at the cursor.
+		if input == m.input.Value() && !m.cursorAtEnd() {
+			return nil
+		}
+		return emojiSuggestions(input)
+	}
+	if strings.Contains(input, "\n") {
 		return nil
 	}
 	name, arg, hasArg := strings.Cut(input, " ")
@@ -241,6 +251,40 @@ func completePath(prefix, typed, home string,
 	return out
 }
 
+// emojiToken matches a :shortcode being typed at the end of the input,
+// after a space or bracket (so "12:30" is not taken for a code).
+var emojiToken = regexp.MustCompile(`(?:^|[\s(\[{"'])(:[a-zA-Z0-9_+\-]{2,})$`)
+
+// cursorAtEnd reports whether the input cursor is after the last character.
+func (m *model) cursorAtEnd() bool {
+	if m.input.Line() != m.input.LineCount()-1 {
+		return false
+	}
+	value := m.input.Value()
+	last := value[strings.LastIndex(value, "\n")+1:]
+	li := m.input.LineInfo()
+	return li.StartColumn+li.ColumnOffset == utf8.RuneCountInString(last)
+}
+
+// emojiSuggestions completes a :shortcode at the end of input. Accepting
+// one replaces the code with the emoji and a space.
+func emojiSuggestions(input string) []suggestion {
+	loc := emojiToken.FindStringSubmatchIndex(input)
+	if loc == nil {
+		return nil
+	}
+	start := loc[2]
+	var out []suggestion
+	for _, e := range emoji.Search(input[start+1:], 50) {
+		out = append(out, suggestion{
+			text:  input[:start] + e.Emoji + " ",
+			label: e.Emoji + "  :" + e.Code + ":",
+			desc:  e.Desc,
+		})
+	}
+	return out
+}
+
 func escapePath(s string) string   { return strings.ReplaceAll(s, " ", `\ `) }
 func unescapePath(s string) string { return strings.ReplaceAll(s, `\ `, " ") }
 
@@ -273,7 +317,7 @@ func (m *model) suggestionLines() []string {
 	end := min(len(m.sugg), start+maxSuggestionsShown)
 	labelW := 0
 	for _, s := range m.sugg[start:end] {
-		labelW = max(labelW, len([]rune(s.label)))
+		labelW = max(labelW, ansi.StringWidth(s.label)) // emoji are 2 columns wide
 	}
 	var out []string
 	for i := start; i < end; i++ {

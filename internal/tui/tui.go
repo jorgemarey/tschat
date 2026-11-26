@@ -20,6 +20,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jorgemarey/tschat/internal/client"
+	"github.com/jorgemarey/tschat/internal/emoji"
 	"github.com/jorgemarey/tschat/internal/files"
 	"github.com/jorgemarey/tschat/internal/images"
 	"github.com/jorgemarey/tschat/internal/notify"
@@ -611,6 +612,7 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 		line = trimmed[1:]
 	}
 
+	line = emoji.Replace(line) // complete :codes: typed out by hand
 	if m.o.Mode == ModeHub {
 		m.send(proto.Frame{Type: proto.TypeSend, Body: line})
 		return m, nil

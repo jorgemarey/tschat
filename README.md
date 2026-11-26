@@ -75,6 +75,12 @@ kill -HUP <pid>    # reload users/rooms
   paths for `/send`. Path completion works like a shell: directories end in `/`, hidden
   files only show after a `.`, spaces become `\ `, and `~` works. Use `↑`/`↓` to choose,
   **Tab** to complete and **Esc** to close the list. **Enter** always sends what you typed.
+- **Emoji:** type `:` and at least two letters (e.g. `:thu`) to get emoji suggestions, ranked
+  by code and description. **Tab** inserts the emoji. Codes typed out in full (`:tada:`) are
+  converted when you send. Unknown codes and things like `12:30:45` are left alone. The
+  codes are the GitHub/Slack set from [gemoji](https://github.com/github/gemoji) (MIT),
+  built into the binary; regenerate them with `go generate ./internal/emoji`. You can
+  also insert emoji with your desktop's emoji picker or by pasting.
 - Commands: `/join <room>`, `/rooms`, `/who [room]`, `/send <path>`, `/get <n>`, `/view <n>`,
   `/notify [on|off]`, `/mouse`, `/help`, `/quit`. `/help` (or `?` in the room picker) opens a panel with every command
   and key. Start a message with `//` to send a literal `/`.
@@ -150,3 +156,35 @@ tschat p2p -u alice --peer nodekey:… # or admit only a known key
   format aren't stable yet, so this module pins v0.8.0.
 - Tests: `go test ./...`. Tests over real tailcat (need network):
   `go test -tags e2e ./internal/server/`.
+
+## TODO
+
+### Multi-room sidebar
+
+- [ ] Hub: let one session be in several rooms at once (subscribe to every allowed room)
+      instead of one room per connection.
+- [ ] TUI: a chat list sidebar with each room's last message and unread count. Switch
+      rooms instantly, with no rejoin or history reload.
+- [ ] Layout: sidebar always visible on wide terminals; separate list and conversation
+      screens on narrow ones.
+- [ ] p2p stays a single conversation (no sidebar).
+
+### Chat features
+
+- [ ] Reply / quote a message (`send{reply_to: id}`), shown as a quote above the bubble.
+- [ ] Typing indicator ("bob is typing…"): throttled `typing{room}` frames, never stored.
+- [ ] @mentions: highlight your name and always notify, even with room notifications
+      reduced.
+- [ ] Load older history when scrolling to the top (`history{room, before_id, n}`).
+- [ ] Read receipts ✓✓ (`read{room, up_to_id}`), with per-user read markers on the hub;
+      in-memory only in stateless mode. Decide whether they are opt-in.
+- [ ] Edit / delete your own messages (`edit{id}`, `delete{id}`), stored as updates.
+- [ ] Reactions 👍 (`react{id, emoji}`), counted per message; reuse the emoji picker.
+
+### Later
+
+- [ ] Image previews inside bubbles (kitty Unicode placeholders), with an auto-download
+      size limit.
+- [ ] Admin tools: kick a user, one-time invite codes.
+- [ ] Self-hosted DERP relay support documented end to end.
+- [ ] Browser client (WASM; relay-only connections).

@@ -197,7 +197,8 @@ published.
 - Scroll with **PgUp/PgDn**. When the input is empty, **↑/↓** and **Home/End** scroll too.
   If you've scrolled up, new messages show a "↓ N new messages" marker.
 - The mouse is not captured by default, so normal text selection works.
-  `--mouse` (or `/mouse` while chatting) turns on wheel scrolling; hold Shift to select text.
+  `--mouse` (or `/mouse` while chatting) turns on wheel scrolling; hold Shift to select text
+  or click links.
 - **Autocomplete:** typing `/` shows matching commands, and after a command its arguments:
   rooms for `/join`, file numbers for `/get` and `/view`, `on`/`off` for `/notify`, and file
   paths for `/send`. Path completion works like a shell: directories end in `/`, hidden
@@ -210,7 +211,7 @@ published.
   built into the binary; regenerate them with `go generate ./internal/emoji`. You can
   also insert emoji with your desktop's emoji picker or by pasting.
 - Commands: `/join <room>`, `/rooms`, `/who [room]`, `/sidebar`, `/mute [room]`, `/send <path>`,
-  `/get <n>`, `/view <n>`, `/notify [on|off]`, `/mouse`, `/help`, `/quit`. `/help` opens a
+  `/get <n>`, `/view <n>`, `/notify [on|off]`, `/mouse`, `/reconnect`, `/help`, `/quit`. `/help` opens a
   panel with every command and key. Start a message with `//` to send a literal `/`.
 
 ## Rooms and the sidebar
@@ -247,6 +248,41 @@ published.
     `show_active_room = false` in the `server` block. Then only "online" is shown.
 - Rooms appear in the order they're written in the config file.
 - p2p chats have no rooms and no sidebar.
+
+## Links
+
+- `http://` and `https://` URLs in messages are underlined and clickable. They're sent to the
+  terminal as [OSC 8 hyperlinks](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda),
+  so a long URL wrapped over several lines of a bubble still opens as one link.
+- Supported by kitty, Ghostty, WezTerm, iTerm2, Windows Terminal, GNOME Terminal and other
+  VTE terminals, among others. Some need ctrl+click or cmd+click.
+- With `--mouse`, tschat receives the clicks; hold Shift (or your terminal's link modifier)
+  to click a link.
+- The link text is always the URL itself, so a message can't disguise where a link goes.
+  URLs are plain ASCII; anything after a non-ASCII character isn't part of the link.
+- Inside tmux (3.4 or newer), enable hyperlinks with
+  `set -as terminal-features "*:hyperlinks"`.
+- `--links off` (or `$TSCHAT_LINKS=off`) stops sending hyperlinks, for terminals that show
+  them as garbage.
+
+## Connection drops
+
+- The client pings the hub every 15 seconds. If nothing arrives for 45 seconds, the
+  connection counts as lost. The hub does the same for clients, so dead sessions stop
+  showing as online.
+- When the connection drops, the client reconnects on its own. The header turns red and
+  shows the countdown to the next attempt. The waits grow 1s, 2s, 4s, … up to
+  `--reconnect-max` (default 5m, or `$TSCHAT_RECONNECT_MAX`), and then it retries at that
+  interval until you quit. `/reconnect` tries right away. `--reconnect-max off` ends the
+  chat instead.
+- While disconnected you can read, scroll and switch rooms, but messages aren't sent:
+  Enter leaves your text in the input. Running uploads and downloads fail; start them again
+  once you're back.
+- Once back, the room you're in is joined again and its recent history merged in, so
+  messages sent while you were away show up (up to the hub's `history_on_join`, 50 by
+  default). If there may be more, the chat says so. Other rooms catch up when you open them.
+- If the hub refuses you on reconnect (for example, your key was removed), the chat ends.
+- p2p chats don't reconnect.
 
 ## Attachments
 
@@ -289,8 +325,9 @@ published.
 
 ## Notifications
 
-- When the terminal doesn't have focus, every new message in the current room (hub) or
-  from your peer (p2p) shows a desktop notification.
+- When the terminal doesn't have focus, every new message in an unmuted room (hub) or
+  from your peer (p2p) shows a desktop notification. Losing and regaining the hub
+  connection notifies too.
 - `/notify` turns notifications off and on during a chat (`/notify on|off` sets the state
   directly). Starting with `--notify off` begins with them off; `/notify on` still works.
 - `--notify auto|osc9|osc777|osc99|bell|off` (or `$TSCHAT_NOTIFY`).

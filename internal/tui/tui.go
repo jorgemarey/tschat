@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"slices"
 	"strings"
@@ -53,9 +52,12 @@ type ConnectFunc func(ctx context.Context, report func(Status)) (Session, error)
 
 // Options configures the TUI.
 type Options struct {
-	Mode           Mode
-	User           string
-	Room           string // hub: room to join directly (optional)
+	Mode Mode
+	User string
+	Room string // hub: room to open first (optional)
+	// ReconnectMax is the longest wait between reconnect attempts after the
+	// hub connection drops (hub only); 0 ends the chat instead.
+	ReconnectMax   time.Duration
 	Connect        ConnectFunc
 	MaxMessageSize int   // p2p: outgoing message limit
 	MaxAttachment  int64 // largest file to send (p2p) or receive; 0 = no limit
@@ -70,6 +72,8 @@ type Options struct {
 	Images   bool              // the terminal supports kitty graphics: enables /view
 	CellSize func() (w, h int) // terminal cell size in pixels (0, 0 if unknown)
 	Out      io.Writer         // terminal output for images; default os.Stdout
+
+	Links bool // wrap URLs in OSC 8 hyperlinks
 }
 
 // Run runs the TUI until the user quits.
@@ -125,6 +129,7 @@ const (
 
 type entry struct {
 	kind entryKind
+	id   uint64 // hub message ID (0 for local entries)
 	ts   time.Time
 	from string
 	body string
@@ -137,7 +142,16 @@ type (
 	connectedMsg struct{ sess Session }
 	connErrMsg   struct{ err error }
 	frameMsg     struct{ f proto.Frame }
-	recvErrMsg   struct{ err error }
+	// connFrameMsg and connLostMsg come from a connection's reader and
+	// writer; they are ignored once that connection was replaced.
+	connFrameMsg struct {
+		conn *client.Conn
+		f    proto.Frame
+	}
+	connLostMsg struct {
+		conn *client.Conn
+		err  error
+	}
 )
 
 type model struct {
@@ -191,6 +205,16 @@ type model struct {
 	sidebarOn      bool
 	sidebarForced  bool     // shown although the terminal is narrow
 	sidebarRows    []string // room on each sidebar line (for clicks)
+	// hub reconnection (see reconnect.go)
+	offline      bool // the connection dropped; no hub until the next welcome
+	awaitWelcome bool // hello sent on this connection, welcome not yet received
+	dialing      bool
+	attempt      int
+	retryAt      time.Time
+	retryGen     int    // invalidates scheduled retries
+	ticking      bool   // the countdown tick is running
+	lastDialErr  string // why the last attempt failed
+	rejoined     bool   // say "reconnected" once the active room's history is in
 	// p2p
 	peer string
 
@@ -258,26 +282,45 @@ func (m *model) connect(ctx context.Context) {
 
 func (m *model) recvCmd() tea.Cmd {
 	conn := m.conn
+	if conn == nil {
+		return nil
+	}
 	return func() tea.Msg {
 		f, err := conn.Recv()
 		if err != nil {
-			return recvErrMsg{err}
+			return connLostMsg{conn, err}
 		}
-		return frameMsg{f}
+		return connFrameMsg{conn, f}
 	}
 }
 
-// writeLoop sends queued frames in order.
-func (m *model) writeLoop(conn *client.Conn) {
-	for f := range m.outbox {
+// writeLoop sends the frames queued on out, in order, until out is closed.
+func (m *model) writeLoop(conn *client.Conn, out chan proto.Frame) {
+	for f := range out {
 		if err := conn.Send(f); err != nil {
-			m.prog.Send(recvErrMsg{err})
+			m.post(connLostMsg{conn, err})
 			return
 		}
 	}
 }
 
+// attach starts using an established connection: it gets a fresh outgoing
+// queue and writer, and the hello goes out first.
+func (m *model) attach(sess Session) {
+	m.conn, m.host = sess.Conn, sess.Host
+	if m.host != nil {
+		go m.serveHost(m.host)
+	}
+	m.outbox = make(chan proto.Frame, 64)
+	go m.writeLoop(m.conn, m.outbox)
+	m.awaitWelcome = m.o.Mode == ModeHub
+	m.send(proto.Frame{Type: proto.TypeHello, Proto: proto.Version, User: m.o.User})
+}
+
 func (m *model) send(f proto.Frame) {
+	if m.offline && m.conn == nil {
+		return // reconnecting: the room is joined again once back
+	}
 	select {
 	case m.outbox <- f:
 	default:
@@ -398,32 +441,29 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case connectedMsg:
-		m.conn, m.host = msg.sess.Conn, msg.sess.Host
-		if m.host != nil {
-			go m.serveHost(m.host)
-		}
-		go m.writeLoop(m.conn)
+		m.attach(msg.sess)
 		m.state = stHandshake
 		m.status = Status{Text: "handshaking…"}
-		m.send(proto.Frame{Type: proto.TypeHello, Proto: proto.Version, User: m.o.User})
 		return m, m.recvCmd()
 
 	case connErrMsg:
 		m.end(msg.err.Error())
 		return m, nil
 
-	case recvErrMsg:
-		if m.state == stEnded {
+	case connFrameMsg:
+		if msg.conn != m.conn {
+			return m, nil // from a connection that was replaced
+		}
+		return m.Update(frameMsg{msg.f})
+
+	case connLostMsg:
+		if msg.conn != m.conn || m.state == stEnded {
 			return m, nil
 		}
-		reason := "connection closed"
-		if m.o.Mode == ModeP2P && m.peer != "" {
-			reason = m.peer + " left the chat"
-		} else if !errors.Is(msg.err, io.EOF) && !errors.Is(msg.err, net.ErrClosed) {
-			reason = "connection lost: " + msg.err.Error()
-		}
-		m.end(reason)
-		return m, nil
+		return m, m.connLost(msg.err)
+
+	case retryMsg, tickMsg, redialedMsg, pingMsg:
+		return m, m.handleReconnect(msg)
 
 	case frameMsg:
 		var cmd tea.Cmd
@@ -525,6 +565,10 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if k.Type == tea.KeyEnter && !k.Alt {
 		line := m.input.Value()
+		if m.offline && isMessage(line) {
+			m.addError("not connected: the message was not sent (it is still in the input)")
+			return m, nil
+		}
 		m.input.Reset()
 		m.updateSuggestions()
 		m.layout()
@@ -588,13 +632,21 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 		case "/mouse":
 			m.mouse = !m.mouse
 			if m.mouse {
-				m.addSystem("mouse on: wheel scrolls; hold shift to select text")
+				m.addSystem("mouse on: wheel scrolls; hold shift to select text or click links")
 				return m, tea.EnableMouseCellMotion
 			}
 			m.addSystem("mouse off: text selection works normally; scroll with PgUp/PgDn")
 			return m, tea.DisableMouse
 		}
 		if m.o.Mode == ModeHub {
+			switch cmd {
+			case "/reconnect":
+				return m, m.reconnectNow()
+			case "/rooms", "/who":
+				if m.notConnected() {
+					return m, nil
+				}
+			}
 			switch cmd {
 			case "/join", "/j":
 				if len(args) != 1 {
@@ -646,6 +698,13 @@ func (m *model) submit(line string) (tea.Model, tea.Cmd) {
 	m.send(proto.Frame{Type: proto.TypeMsg, Msg: &msg})
 	m.addMsg(msg)
 	return m, nil
+}
+
+// isMessage reports whether an input line would be sent as a message
+// rather than run as a command.
+func isMessage(line string) bool {
+	t := strings.TrimSpace(line)
+	return t != "" && (!strings.HasPrefix(t, "/") || strings.HasPrefix(t, "//"))
 }
 
 func (m *model) handleP2PFrame(f proto.Frame) tea.Cmd {
@@ -801,6 +860,7 @@ func (m *model) refresh(force bool) {
 		width: max(10, m.chatWidth()-1), // keep a column free at the right edge
 		self:  m.o.User,
 		now:   time.Now(),
+		links: m.o.Links,
 	}))
 	if atBottom || force {
 		m.vp.GotoBottom()
@@ -868,6 +928,10 @@ func (m *model) header() string {
 		s = fmt.Sprintf(" tschat p2p │ %s ⇄ %s │ peer key %s ", m.o.User, m.peer, m.conn.PeerKey.ShortString())
 	} else {
 		s = fmt.Sprintf(" tschat │ #%s │ %s │ ", m.room, m.o.User)
+		if m.offline {
+			s += "⚠ " + m.offlineStatus() + " "
+			return styleHeaderOffline.Render(padTrunc(s, m.width))
+		}
 		if m.showActive {
 			var away []string
 			for _, u := range m.users {

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -120,6 +121,11 @@ func (m *model) openViewer(a *attachment) tea.Cmd {
 		m.wanted.AddMem(fi)
 		m.send(protoGet(fi.ID))
 		return nil
+	}
+	if m.offline {
+		return func() tea.Msg {
+			return viewDataMsg{fileID: fi.ID, err: errors.New("not connected; try again once reconnected")}
+		}
 	}
 	conn, user, ctx, max := m.conn, m.o.User, m.ctx, m.o.MaxAttachment
 	go func() {

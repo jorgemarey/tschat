@@ -199,6 +199,9 @@ func (m *model) cmdSend(arg string) tea.Cmd {
 		m.addError("usage: /send <path>  (tip: drag a file into the terminal to paste its path)")
 		return nil
 	}
+	if m.notConnected() {
+		return nil
+	}
 	if m.o.Mode == ModeHub {
 		r, ok := m.roomByName(m.room)
 		if ok && !r.Attachments {
@@ -271,6 +274,9 @@ func (m *model) cmdGet(arg string) tea.Cmd {
 		// We are the p2p host: ask the joiner to push the file to us.
 		m.wanted.Add(fi)
 		m.send(proto.Frame{Type: proto.TypeGet, File: &proto.FileInfo{ID: fi.ID}})
+		return nil
+	}
+	if m.notConnected() {
 		return nil
 	}
 	conn, user, ctx, max := m.conn, m.o.User, m.ctx, m.o.MaxAttachment

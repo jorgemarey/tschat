@@ -38,6 +38,7 @@ func (m *model) helpSections() []struct {
 		{"pgup / pgdn", "scroll"},
 		{"↑ ↓ home end", "scroll (when the input is empty)"},
 		{"← →  g  esc", "image viewer: previous/next, save, back to chat"},
+		{"click a link", m.linkHelp()},
 		{"esc", "close this help"},
 		{"ctrl+c", "quit"},
 	}
@@ -86,6 +87,17 @@ func (m *model) viewHelp() string {
 		Render(strings.Join(lines, "\n"))
 	header := styleHeader.Render(padTrunc(" tschat │ help ", m.width))
 	return header + "\n" + lipgloss.Place(m.width, max(1, m.height-1), lipgloss.Center, lipgloss.Center, box)
+}
+
+// linkHelp describes how to open links.
+func (m *model) linkHelp() string {
+	switch {
+	case !m.o.Links:
+		return "links are off (--links off): your terminal may still detect URLs that fit on one line"
+	case m.mouse:
+		return "open it: shift+click (or the terminal's link modifier) while the mouse is captured"
+	}
+	return "open it (some terminals need ctrl+click or cmd+click; inside tmux, enable hyperlinks)"
 }
 
 func viewHelp(supported bool) string {

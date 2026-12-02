@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"hash/fnv"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ type renderOpts struct {
 	self  string    // own username: right-aligned bubbles
 	now   time.Time // for "Today"/"Yesterday"
 	loc   *time.Location
+	links bool // OSC 8 hyperlinks (URLs are underlined either way)
 }
 
 // Adaptive colors: {Light, Dark}.
@@ -50,15 +52,16 @@ var (
 		{Light: "#0550ae", Dark: "#79c0ff"},
 	}
 
-	styleHeader = lipgloss.NewStyle().Bold(true).Foreground(colHeaderF).Background(colHeaderB)
-	styleDim    = lipgloss.NewStyle().Foreground(colDim)
-	styleSystem = lipgloss.NewStyle().Foreground(colDim).Italic(true)
-	styleError  = lipgloss.NewStyle().Foreground(colError)
-	styleSel    = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
-	styleAddr   = lipgloss.NewStyle().Bold(true).Foreground(colAddr)
-	styleNotice = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
-	styleKey    = lipgloss.NewStyle().Bold(true)
-	styleFile   = lipgloss.NewStyle().Bold(true)
+	styleHeader        = lipgloss.NewStyle().Bold(true).Foreground(colHeaderF).Background(colHeaderB)
+	styleHeaderOffline = lipgloss.NewStyle().Bold(true).Foreground(colHeaderF).Background(colError)
+	styleDim           = lipgloss.NewStyle().Foreground(colDim)
+	styleSystem        = lipgloss.NewStyle().Foreground(colDim).Italic(true)
+	styleError         = lipgloss.NewStyle().Foreground(colError)
+	styleSel           = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
+	styleAddr          = lipgloss.NewStyle().Bold(true).Foreground(colAddr)
+	styleNotice        = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
+	styleKey           = lipgloss.NewStyle().Bold(true)
+	styleFile          = lipgloss.NewStyle().Bold(true)
 )
 
 func nameColor(name string) lipgloss.AdaptiveColor {
@@ -160,7 +163,6 @@ func renderNotice(e entry, width int) string {
 }
 
 func renderPlain(e entry, o renderOpts) string {
-	ts := styleDim.Render(e.ts.In(o.loc).Format("15:04"))
 	name := nameStyle(e.from)
 	if e.from == o.self {
 		name = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
@@ -169,9 +171,21 @@ func renderPlain(e entry, o renderOpts) string {
 	if e.att != nil {
 		body = strings.TrimSpace("📎 " + e.att.info.Name + " · " + e.att.status() + " " + body)
 	}
-	line := ts + " " + name.Render(e.from) + ": " + body
-	return ansi.Wrap(line, o.width, "")
+	// Wrap the plain text, then style it line by line.
+	ts := e.ts.In(o.loc).Format("15:04")
+	prefix := ts + " " + e.from + ": "
+	n := len([]rune(ts))
+	spans := []span{
+		{0, n, func(s string) string { return styleDim.Render(s) }},
+		{n + 1, n + 1 + len([]rune(e.from)), func(s string) string { return name.Render(s) }},
+	}
+	spans = append(spans, linkSpans(body, len([]rune(prefix)), o.links, linkSeed(e))...)
+	plain := prefix + body
+	return strings.Join(styleWrapped(plain, spans, strings.Split(ansi.Wrap(plain, o.width, ""), "\n")), "\n")
 }
+
+// linkSeed identifies a message for its hyperlink ids.
+func linkSeed(e entry) string { return fmt.Sprintf("%d-%d", e.id, e.ts.UnixNano()) }
 
 // attachmentLines renders a file inside a bubble: name, then status.
 func attachmentLines(a *attachment, maxInner int) []bodyLine {
@@ -254,7 +268,8 @@ func bubbleBody(group []entry, o renderOpts, maxInner int) []bodyLine {
 			body = append(body, attachmentLines(m.att, maxInner)...)
 		}
 		if m.body != "" || m.att == nil {
-			for _, l := range strings.Split(ansi.Wrap(m.body, maxInner, ""), "\n") {
+			wrapped := strings.Split(ansi.Wrap(m.body, maxInner, ""), "\n")
+			for _, l := range styleWrapped(m.body, linkSpans(m.body, 0, o.links, linkSeed(m)), wrapped) {
 				body = append(body, bodyLine{text: l})
 			}
 		}

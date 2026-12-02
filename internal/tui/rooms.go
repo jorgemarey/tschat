@@ -45,8 +45,10 @@ func (m *model) allowedRooms() []string {
 }
 
 // syncRooms updates room states from a room list (welcome or rooms frame):
-// new allowed rooms are added, rooms without access are dropped.
-func (m *model) syncRooms(rooms []proto.RoomInfo) {
+// new allowed rooms are added, rooms without access are dropped. After a
+// reconnect, rooms whose last message changed get it as their preview and
+// count as unread (how many were missed is unknown; at least one).
+func (m *model) syncRooms(rooms []proto.RoomInfo, reconnected bool) {
 	m.rooms = rooms
 	keep := map[string]bool{}
 	for _, r := range rooms {
@@ -61,6 +63,12 @@ func (m *model) syncRooms(rooms []proto.RoomInfo) {
 			if r.Last != nil {
 				last := *r.Last
 				st.last = &last
+			}
+		} else if reconnected && r.Last != nil && (st.last == nil || !sameMessage(*st.last, *r.Last)) {
+			last := *r.Last
+			st.last = &last
+			if r.Name != m.room && proto.Sanitize(last.From) != m.o.User {
+				st.unread = max(st.unread, 1)
 			}
 		}
 		st.info = r
@@ -125,7 +133,53 @@ func (m *model) roomEntry(msg proto.Message) entry {
 	if a != nil {
 		a.from, a.ts = from, msg.TS
 	}
-	return entry{kind: kindMsg, ts: msg.TS, from: from, body: proto.Sanitize(msg.Body), att: a}
+	return entry{kind: kindMsg, id: msg.ID, ts: msg.TS, from: from, body: proto.Sanitize(msg.Body), att: a}
+}
+
+// sameMessage tells whether a and b are the same hub message. IDs restart
+// when an ephemeral hub restarts, so the timestamp is compared too.
+func sameMessage(a, b proto.Message) bool { return a.ID == b.ID && a.TS.Equal(b.TS) }
+
+type msgKey struct {
+	id uint64
+	ts int64
+}
+
+func entryKey(e entry) msgKey { return msgKey{e.id, e.ts.UnixNano()} }
+
+func messageKey(h proto.Message) msgKey { return msgKey{h.ID, h.TS.UnixNano()} }
+
+// mergeHistory adds the messages of history that st doesn't have yet. It
+// reports whether messages may be missing between the cached ones and the
+// history (the newest cached message is older than the whole history).
+func (m *model) mergeHistory(st *roomState, room string, history []proto.Message) (gap bool) {
+	seen := map[msgKey]bool{}
+	var newest *entry
+	for i, e := range st.entries {
+		if e.kind == kindMsg && e.id != 0 {
+			seen[entryKey(e)] = true
+			newest = &st.entries[i]
+		}
+	}
+	if newest != nil && len(history) > 0 {
+		k := entryKey(*newest)
+		found := false
+		for _, h := range history {
+			if messageKey(h) == k {
+				found = true
+				break
+			}
+		}
+		gap = !found && history[0].TS.After(newest.ts)
+	}
+	for _, h := range history {
+		h.Room = room
+		if seen[messageKey(h)] {
+			continue
+		}
+		st.entries = append(st.entries, m.roomEntry(h))
+	}
+	return gap
 }
 
 // addHubMsg adds a live hub message to its room.
@@ -155,12 +209,27 @@ func (m *model) addHubMsg(msg proto.Message) {
 func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
 	switch f.Type {
 	case proto.TypeWelcome:
+		m.awaitWelcome = false
+		reconnected := m.offline
 		m.showActive = f.ShowActive
-		m.syncRooms(f.Rooms)
+		m.syncRooms(f.Rooms, reconnected)
+		heartbeat := m.startHeartbeat(f.Heartbeat)
 		rooms := m.allowedRooms()
 		if len(rooms) == 0 {
 			m.end("you don't have access to any room on this hub")
 			return nil
+		}
+		if reconnected {
+			m.backOnline()
+			if m.roomStates[m.room] != nil {
+				m.send(proto.Frame{Type: proto.TypeJoin, Room: m.room})
+			} else {
+				m.notes = append(m.notes, fmt.Sprintf("you no longer have access to #%s", m.room))
+				m.room = ""
+				m.switchRoom(rooms[0])
+			}
+			m.layout()
+			return heartbeat
 		}
 		first := rooms[0]
 		if want := m.o.Room; want != "" {
@@ -172,19 +241,21 @@ func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
 		}
 		m.room = first
 		m.send(proto.Frame{Type: proto.TypeJoin, Room: first})
+		return heartbeat
 
 	case proto.TypeJoined:
 		st := m.roomStates[f.Room]
 		if st == nil {
 			return nil
 		}
-		st.loaded = true
 		st.users, st.here = f.Users, f.Here
-		st.entries = []entry{{kind: kindSystem, ts: nowFunc(), body: fmt.Sprintf("#%s — %s", f.Room, describeRoom(st.info, false))}}
-		for _, h := range f.History {
-			h.Room = f.Room
-			st.entries = append(st.entries, m.roomEntry(h))
+		if !st.loaded {
+			st.entries = []entry{{kind: kindSystem, ts: nowFunc(), body: fmt.Sprintf("#%s — %s", f.Room, describeRoom(st.info, false))}}
+		} else if f.Room == m.room {
+			st.entries = m.entries // the shown copy may have newer notes
 		}
+		st.loaded = true
+		gap := m.mergeHistory(st, f.Room, f.History)
 		if n := len(f.History); n > 0 {
 			last := f.History[n-1]
 			st.last = &last
@@ -196,6 +267,13 @@ func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
 			st.entries = append(st.entries, entry{kind: kindError, ts: nowFunc(), body: n})
 		}
 		m.notes = nil
+		if m.rejoined {
+			m.rejoined = false
+			if gap {
+				st.entries = append(st.entries, entry{kind: kindError, ts: nowFunc(), body: "some messages sent while you were away may be missing"})
+			}
+			st.entries = append(st.entries, entry{kind: kindSystem, ts: nowFunc(), body: "reconnected"})
+		}
 		m.entries = st.entries
 		m.users, m.here = st.users, st.here
 		m.state = stChat
@@ -232,7 +310,7 @@ func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
 		m.addSystem(line)
 
 	case proto.TypeRooms:
-		m.syncRooms(f.Rooms)
+		m.syncRooms(f.Rooms, false)
 		if m.roomsRequested {
 			m.roomsRequested = false
 			for _, r := range f.Rooms {
@@ -246,7 +324,7 @@ func (m *model) handleHubFrame(f proto.Frame) tea.Cmd {
 	case proto.TypeError:
 		msg := proto.Sanitize(f.Error)
 		switch {
-		case m.state == stHandshake && m.room == "":
+		case m.awaitWelcome:
 			m.end("server refused: " + msg)
 		case f.Code == proto.CodeRemoved:
 			delete(m.roomStates, m.room)

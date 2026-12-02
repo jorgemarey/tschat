@@ -51,6 +51,7 @@ func (m *model) commands() []command {
 		{name: "/view", aliases: []string{"/v"}, args: "<n>", desc: viewHelp(m.o.Images), arg: argImage},
 		{name: "/notify", args: "[on|off]", desc: "turn desktop notifications on or off", arg: argOnOff},
 		{name: "/mouse", desc: "toggle mouse capture (wheel scrolling vs. text selection)"},
+		{name: "/reconnect", desc: "retry now while disconnected, instead of waiting", hubOnly: true},
 		{name: "/help", aliases: []string{"/h", "/?"}, desc: "show this help"},
 		{name: "/quit", aliases: []string{"/q", "/exit"}, desc: "leave"},
 	}

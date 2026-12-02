@@ -64,6 +64,12 @@ const (
 	TypePresence = "presence"
 	TypeError    = "error"
 
+	// Heartbeat (hub): the client sends ping every Heartbeat seconds once
+	// the welcome advertises it, and the hub answers pong. Hubs that don't
+	// advertise a heartbeat are never pinged.
+	TypePing = "ping"
+	TypePong = "pong"
+
 	// File transfer frames.
 	TypeUpload   = "upload"
 	TypeDownload = "download"
@@ -107,10 +113,13 @@ type Frame struct {
 	Here    []string   `json:"here,omitempty"`
 	// ShowActive (welcome) tells whether the hub shares which room each
 	// user is viewing; Here fields are only meaningful when it does.
-	ShowActive bool      `json:"show_active,omitempty"`
-	Code       string    `json:"code,omitempty"`
-	File       *FileInfo `json:"file,omitempty"`
-	Error      string    `json:"error,omitempty"`
+	ShowActive bool `json:"show_active,omitempty"`
+	// Heartbeat (welcome) is the ping interval in seconds the hub expects
+	// from clients; 0 means the hub doesn't support pings.
+	Heartbeat int       `json:"heartbeat,omitempty"`
+	Code      string    `json:"code,omitempty"`
+	File      *FileInfo `json:"file,omitempty"`
+	Error     string    `json:"error,omitempty"`
 }
 
 // FileInfo describes an attachment.

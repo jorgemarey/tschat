@@ -299,6 +299,7 @@ type clientFlags struct {
 	downloadDir   *string
 	maxAttachment *string
 	images        *string
+	links         *string
 }
 
 func envOr(name, def string) string {
@@ -322,6 +323,7 @@ func addClientFlags(fs *flag.FlagSet) *clientFlags {
 		downloadDir:   fs.String("download-dir", envOr("TSCHAT_DOWNLOAD_DIR", defaultDownloadDir()), "where /get saves files (default $TSCHAT_DOWNLOAD_DIR or ~/Downloads/tschat)"),
 		maxAttachment: fs.String("max-attachment-size", "25MB", "largest file to receive (and to send in p2p)"),
 		images:        fs.String("images", envOr("TSCHAT_IMAGES", "auto"), "show images with /view: auto (ask the terminal) | kitty | off (default $TSCHAT_IMAGES or auto)"),
+		links:         fs.String("links", envOr("TSCHAT_LINKS", "on"), "make URLs clickable with OSC 8 hyperlinks: on | off (default $TSCHAT_LINKS or on)"),
 	}
 }
 
@@ -372,6 +374,13 @@ func (cf *clientFlags) tuiOptions(mode tui.Mode) (tui.Options, error) {
 	case "off":
 	default:
 		return o, fmt.Errorf("-images %q: want auto, kitty or off", *cf.images)
+	}
+	switch *cf.links {
+	case "on":
+		o.Links = true
+	case "off":
+	default:
+		return o, fmt.Errorf("-links %q: want on or off", *cf.links)
 	}
 	return o, nil
 }
@@ -425,7 +434,8 @@ func loadClientKey(path string, announce bool) (key.NodePrivate, error) {
 func cmdJoin(args []string) error {
 	fs := flag.NewFlagSet("join", flag.ContinueOnError)
 	cf := addClientFlags(fs)
-	room := fs.String("r", "", "room to join (default: pick from a list)")
+	room := fs.String("r", "", "room to open first (default: the first room you can access)")
+	reconnectMax := fs.String("reconnect-max", envOr("TSCHAT_RECONNECT_MAX", "5m"), "when the connection drops, retry with growing waits up to this long (e.g. 30s, 5m); off disables reconnecting (default $TSCHAT_RECONNECT_MAX or 5m)")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -439,6 +449,9 @@ func cmdJoin(args []string) error {
 	}
 	opts, err := cf.tuiOptions(tui.ModeHub)
 	if err != nil {
+		return err
+	}
+	if opts.ReconnectMax, err = parseReconnectMax(*reconnectMax); err != nil {
 		return err
 	}
 	k, logf, cleanup, err := cf.setup()
@@ -456,6 +469,20 @@ func cmdJoin(args []string) error {
 		return tui.Session{Conn: c}, err
 	}
 	return tui.Run(opts)
+}
+
+// parseReconnectMax parses --reconnect-max: a duration of at least one
+// second, or off (0: don't reconnect).
+func parseReconnectMax(s string) (time.Duration, error) {
+	switch s {
+	case "off", "0":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < time.Second {
+		return 0, fmt.Errorf("-reconnect-max %q: want a duration of at least 1s (e.g. 30s, 5m) or off", s)
+	}
+	return d, nil
 }
 
 func cmdP2P(args []string) error {

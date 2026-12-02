@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -37,6 +38,15 @@ const (
 	// is dropped. Sessions get traffic from every room they can access, so
 	// this allows for bursts across rooms.
 	outQueueLen = 1024
+)
+
+// Heartbeat: the welcome asks clients to ping every heartbeatInterval.
+// Once a client has pinged, it is disconnected after heartbeatTimeout
+// without any frame, so dead connections don't linger as "online".
+// Clients that never ping (older versions) are not timed out.
+var (
+	heartbeatInterval = 15 * time.Second
+	heartbeatTimeout  = 3 * heartbeatInterval
 )
 
 // Hub is a chat hub. Create one with New.
@@ -255,7 +265,8 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn, k key.NodePublic) {
 	infos := h.roomInfos(k)
 	h.mu.Lock()
 	h.sessions[s] = struct{}{}
-	s.send(proto.Frame{Type: proto.TypeWelcome, User: s.user, Key: keyStr, Rooms: infos, ShowActive: h.cfg.Server.ShowActiveRoom})
+	s.send(proto.Frame{Type: proto.TypeWelcome, User: s.user, Key: keyStr, Rooms: infos, ShowActive: h.cfg.Server.ShowActiveRoom,
+		Heartbeat: int(heartbeatInterval / time.Second)})
 	for _, r := range h.subscribeAllowedLocked(s) {
 		h.broadcastPresenceLocked(r)
 	}
@@ -274,16 +285,27 @@ func (h *Hub) Serve(ctx context.Context, conn net.Conn, k key.NodePublic) {
 		s.log.Info("disconnected")
 	}()
 
+	pinged := false
 	for {
+		if pinged {
+			conn.SetReadDeadline(time.Now().Add(heartbeatTimeout))
+		}
 		f, err := dec.Decode()
 		if err != nil {
-			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				s.log.Info("heartbeat timed out", "after", heartbeatTimeout)
+			} else if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				s.log.Debug("read failed", "err", err)
 				if errors.Is(err, proto.ErrFrameTooLarge) {
 					s.send(proto.ErrorFrame(proto.CodeTooLarge, "frame too large"))
 				}
 			}
 			return
+		}
+		if f.Type == proto.TypePing {
+			pinged = true
+			s.send(proto.Frame{Type: proto.TypePong})
+			continue
 		}
 		h.handle(s, f)
 	}

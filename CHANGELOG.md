@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Clickable links.** URLs in messages are underlined and sent as OSC 8 hyperlinks, so they open on click even when wrapped over several lines. `--links off` (or `$TSCHAT_LINKS`) turns the hyperlinks off.
+- **Automatic reconnection** to the hub. Waits grow from 1s up to `--reconnect-max` (default 5m, `off` disables it), then repeat at that interval until you quit. The header shows the countdown, and `/reconnect` retries at once.
+  - While disconnected, messages are refused and stay in the input.
+  - On reconnect, the room's history is merged in without duplicates, with a note if messages may be missing.
+  - Desktop notifications when the connection is lost and when it's back.
+- **Heartbeat.** Clients ping the hub every 15 seconds, and either side drops a connection that has been silent for 45 seconds. A dead connection is now noticed without sending a message, and the hub no longer shows dead sessions as online. This works with 0.2.0: an older hub is never pinged, and the hub only times out clients that ping.
+
 ## [0.2.0] - 2026-11-26
 
 ### Breaking changes

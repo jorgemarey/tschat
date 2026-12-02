@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tailscale/tailcat"
@@ -30,7 +32,8 @@ type Conn struct {
 	// key when dialing, the joiner's key when hosting.
 	PeerKey key.NodePublic
 
-	closeOnce sync.Once
+	closeOnce   sync.Once
+	readTimeout atomic.Int64 // nanoseconds; 0 = none
 }
 
 func newConn(nc net.Conn, peer key.NodePublic, closer func() error) *Conn {
@@ -43,14 +46,38 @@ func newConn(nc net.Conn, peer key.NodePublic, closer func() error) *Conn {
 	}
 }
 
+// NewConn wraps an established connection (without tailcat), e.g. one end
+// of a net.Pipe in tests.
+func NewConn(nc net.Conn) *Conn { return newConn(nc, key.NodePublic{}, nil) }
+
 // Send writes a frame.
 func (c *Conn) Send(f proto.Frame) error {
 	c.nc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	return c.enc.Encode(f)
 }
 
-// Recv reads the next frame.
-func (c *Conn) Recv() (proto.Frame, error) { return c.dec.Decode() }
+// Recv reads the next frame. With a read timeout set, it fails with
+// ErrSilent when nothing arrives in time.
+func (c *Conn) Recv() (proto.Frame, error) {
+	d := time.Duration(c.readTimeout.Load())
+	if d > 0 {
+		c.nc.SetReadDeadline(time.Now().Add(d))
+	}
+	f, err := c.dec.Decode()
+	if d > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+		return f, fmt.Errorf("%w for %s", ErrSilent, d)
+	}
+	return f, err
+}
+
+// ErrSilent is returned by Recv when the peer sent nothing within the read
+// timeout: the connection is most likely dead.
+var ErrSilent = errors.New("no response from the server")
+
+// SetReadTimeout makes every following Recv fail if no frame arrives
+// within d (0 disables it). It may be called while a Recv is waiting; it
+// applies from the next Recv on.
+func (c *Conn) SetReadTimeout(d time.Duration) { c.readTimeout.Store(int64(d)) }
 
 // OpenTransfer opens another connection to the same peer over the existing
 // tailcat tunnel, for a file transfer. Only the dialing side can do this

@@ -4,7 +4,7 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-02
 
 ### Added
 
@@ -77,6 +77,7 @@ The first release: a terminal chat over [tailcat](https://github.com/tailscale/t
 - **Commands:** `tschat id` prints your public key, `tschat genkey` creates a server key, and `tschat version` prints the version.
 - **Release binaries** for linux, windows and darwin (amd64 and arm64), and a container image at `ghcr.io/jorgemarey/tschat` (amd64 and arm64).
 
-[Unreleased]: https://github.com/jorgemarey/tschat/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jorgemarey/tschat/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jorgemarey/tschat/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jorgemarey/tschat/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jorgemarey/tschat/releases/tag/v0.1.0
